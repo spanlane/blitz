@@ -24,7 +24,7 @@ use blitz_traits::{
     net::{Body, EntryValue},
     shell::{ColorScheme, FileDialogFilter, ShellProvider, Viewport},
 };
-use dioxus::prelude::*;
+use dioxus_core::prelude::*;
 use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
 
 #[derive(Default)]

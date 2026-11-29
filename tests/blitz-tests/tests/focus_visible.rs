@@ -11,7 +11,7 @@ use blitz_dom::{
 };
 use blitz_test_harness::{Harness, HarnessOptions, key_event};
 use blitz_traits::events::{BlitzImeEvent, DomEvent, EventState, KeyState, UiEvent};
-use dioxus::prelude::*;
+use dioxus_core::prelude::*;
 use keyboard_types::{Key, Modifiers, NamedKey};
 
 fn style_value<D: Document>(harness: &Harness<D>, selector: &str, property: &str) -> String {

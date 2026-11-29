@@ -13,8 +13,8 @@ use blitz_dom::{
 };
 use blitz_traits::events::{DomEvent, DomEventData, EventState, UiEvent};
 use blitz_traits::net::{Entry, EntryValue};
-use dioxus_core::{ElementId, Event, VirtualDom};
 use dioxus_html::{FormValue, PlatformEventData, set_event_converter};
+use dioxus_vdom::{ElementId, Event, VirtualDom};
 use futures_util::task::noop_waker;
 use std::cell::RefCell;
 use std::future::Future;
@@ -41,14 +41,14 @@ pub(crate) fn get_dioxus_id(node: &Node) -> Option<ElementId> {
         .map(ElementId::from_raw)
 }
 
-/// Integrates [`BaseDocument`] from  [`blitz-dom`](blitz_dom)  with [`VirtualDom`] from [`dioxus-core`](dioxus_core)
+/// Integrates [`BaseDocument`] from  [`blitz-dom`](blitz_dom)  with [`VirtualDom`] from [`dioxus-vdom`](dioxus_vdom)
 ///
 /// ### Example
 ///
 /// ```rust
 /// use blitz_traits::shell::{Viewport, ColorScheme};
 /// use dioxus_native_dom::{DioxusDocument, DocumentConfig};
-/// use dioxus::prelude::*;
+/// use dioxus_core::prelude::*;
 ///
 /// // Example Dioxus app
 /// fn app() -> Element {
@@ -459,8 +459,8 @@ impl EventHandler for DioxusEventHandler<'_> {
 mod tests {
     use super::*;
     use blitz_dom::DocumentConfig;
-    use dioxus::prelude::*;
-    use dioxus_core::ScopeId;
+    use dioxus_core::prelude::*;
+    use dioxus_vdom::ScopeId;
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
@@ -853,12 +853,12 @@ mod tests {
         #[component]
         fn Child() -> Element {
             let state = consume_context::<Rc<State>>();
-            state.child.set(Some(dioxus_core::current_scope_id()));
+            state.child.set(Some(dioxus_vdom::current_scope_id()));
             if !state.show.get() {
                 return rsx!(span {});
             }
             state.hide_child.set(true);
-            dioxus_core::schedule_update_any()(ScopeId::APP);
+            dioxus_vdom::schedule_update_any()(ScopeId::APP);
             rsx!(div {
                 onmounted: move |_| state.mounted.set(state.mounted.get() + 1),
             })
@@ -940,8 +940,8 @@ mod tests {
     #[test]
     fn attributes_have_empty_namespace_on_mounted_element() {
         use blitz_dom::ns;
-        use dioxus_core::Element;
         use dioxus_html::MountedData;
+        use dioxus_vdom::Element;
 
         #[derive(Default)]
         struct State {
@@ -949,7 +949,7 @@ mod tests {
         }
 
         fn app() -> Element {
-            let state: Rc<State> = dioxus_core::use_hook(dioxus_core::consume_context);
+            let state: Rc<State> = dioxus_vdom::use_hook(dioxus_vdom::consume_context);
             rsx! {
                 div {
                     "data-state": "open",
