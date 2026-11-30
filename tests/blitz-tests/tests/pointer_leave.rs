@@ -273,3 +273,173 @@ fn cursor_is_set_after_sub_document_handles_event() {
     send(&mut parent, UiEvent::PointerMove(mouse_event(100.0, 250.0)));
     assert_eq!(cursors().len(), count, "{:?}", cursors());
 }
+
+#[derive(Clone, Default)]
+struct DetailedRecorder {
+    events: Arc<Mutex<Vec<(String, NodeId, Vec<NodeId>)>>>,
+}
+
+impl EventHandler for DetailedRecorder {
+    fn handle_event(
+        &mut self,
+        chain: &[NodeId],
+        event: &mut DomEvent,
+        _doc: &mut dyn Document,
+        _event_state: &mut EventState,
+    ) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((event.name().to_string(), event.target, chain.to_vec()));
+    }
+}
+
+fn dispatch_detailed(harness: &mut Harness, event: UiEvent) -> Vec<(String, NodeId, Vec<NodeId>)> {
+    let recorder = DetailedRecorder::default();
+    let events = recorder.events.clone();
+    {
+        let mut doc = harness.base_mut();
+        EventDriver::new(&mut *doc, recorder).handle_ui_event(event);
+    }
+    events.lock().unwrap().clone()
+}
+
+#[test]
+fn pointer_events_none_refresh_hover_still_dispatches_leave_on_next_move() {
+    let mut harness = Harness::from_html_with(
+        r#"<html><body style="margin:0;width:200px;height:200px">
+            <div id="container" style="width:100px;height:100px;pointer-events:none">
+                <div id="child" style="width:100px;height:100px;pointer-events:auto"></div>
+            </div>
+        </body></html>"#,
+        HarnessOptions {
+            width: 200,
+            height: 200,
+            ..Default::default()
+        },
+    );
+    let body = harness.node("body");
+    let container = harness.node("#container");
+    let child = harness.node("#child");
+
+    dispatch_detailed(&mut harness, UiEvent::PointerMove(mouse_event(50.0, 50.0)));
+    harness.pump();
+    assert_eq!(harness.hovered(), Some(child));
+
+    // Child becomes pointer-events: none; resolve() runs refresh_hover(), moving
+    // CSS :hover to <body> before the pointer moves.
+    {
+        let mut doc = harness.base_mut();
+        doc.mutate().set_attribute(
+            child,
+            QualName::new(None, ns!(), LocalName::from("style")),
+            "width:100px;height:100px;pointer-events:none",
+        );
+    }
+    harness.pump();
+    assert_eq!(harness.hovered(), Some(body));
+
+    // Moving the pointer outside the container (still over <body>) must still emit
+    // out/leave boundary events for the previously entered container/child chain.
+    let events = dispatch_detailed(
+        &mut harness,
+        UiEvent::PointerMove(mouse_event(150.0, 150.0)),
+    );
+    harness.pump();
+
+    assert!(
+        events
+            .iter()
+            .any(|(name, _, chain)| name == "pointerout" && chain.contains(&container)),
+        "expected pointerout bubbling through container, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(name, _, chain)| name == "mouseout" && chain.contains(&container)),
+        "expected mouseout bubbling through container, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(name, target, _)| name == "pointerleave" && *target == container),
+        "expected pointerleave targeting container, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(name, target, _)| name == "mouseleave" && *target == container),
+        "expected mouseleave targeting container, got {events:?}"
+    );
+}
+
+#[test]
+fn removing_hovered_child_still_dispatches_leave_on_surviving_container() {
+    let mut harness = Harness::from_html_with(
+        r#"<html><body style="margin:0;width:200px;height:200px">
+            <div id="container" style="width:100px;height:100px;pointer-events:none">
+                <div id="child" style="width:100px;height:100px;pointer-events:auto"></div>
+            </div>
+        </body></html>"#,
+        HarnessOptions {
+            width: 200,
+            height: 200,
+            ..Default::default()
+        },
+    );
+    let body = harness.node("body");
+    let container = harness.node("#container");
+    let child = harness.node("#child");
+
+    dispatch_detailed(&mut harness, UiEvent::PointerMove(mouse_event(50.0, 50.0)));
+    harness.pump();
+    assert_eq!(harness.hovered(), Some(child));
+
+    // Dropping the hovered child retargets dispatched_hover_node_id to the surviving
+    // container, while resolve()/refresh_hover() updates CSS :hover to <body>.
+    {
+        let mut doc = harness.base_mut();
+        doc.mutate().remove_and_drop_node(child);
+    }
+    harness.pump();
+    assert_eq!(harness.hovered(), Some(body));
+
+    // Moving outside the container must dispatch out/leave on the surviving container
+    // without touching the dropped child node.
+    let events = dispatch_detailed(
+        &mut harness,
+        UiEvent::PointerMove(mouse_event(150.0, 150.0)),
+    );
+    harness.pump();
+
+    assert!(
+        !events
+            .iter()
+            .any(|(_, target, chain)| *target == child || chain.contains(&child)),
+        "dropped child node must not appear in dispatched events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(name, target, _)| name == "pointerout" && *target == container),
+        "expected pointerout targeting surviving container, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(name, target, _)| name == "mouseout" && *target == container),
+        "expected mouseout targeting surviving container, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(name, target, _)| name == "pointerleave" && *target == container),
+        "expected pointerleave targeting surviving container, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(name, target, _)| name == "mouseleave" && *target == container),
+        "expected mouseleave targeting surviving container, got {events:?}"
+    );
+}
