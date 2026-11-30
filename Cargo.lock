@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "dioxus-native"
-version = "0.7.0"
+version = "0.8.0-alpha.4"
 dependencies = [
  "android-activity",
  "anyrender",
@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "dioxus-native-dom"
-version = "0.7.0"
+version = "0.8.0-alpha.4"
 dependencies = [
  "blitz-dom",
  "blitz-traits",
