@@ -330,7 +330,7 @@ fn press_space(doc: &mut HtmlDocument, handler: &mut RecordingHandler) {
 
 fn mouse_event(x: f32, y: f32) -> BlitzPointerEvent {
     BlitzPointerEvent {
-        id: BlitzPointerId::Mouse,
+        id: BlitzPointerId::MOUSE,
         is_primary: true,
         coords: PointerCoords {
             page_x: x,

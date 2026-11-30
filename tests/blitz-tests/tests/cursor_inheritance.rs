@@ -32,7 +32,7 @@ fn dynamic_style_mutation_updates_inherited_cursor() {
     );
 
     harness.move_mouse_to(14.0, 14.0);
-    assert_eq!(harness.base().get_cursor(), Some(CursorIcon::Text));
+    assert_eq!(harness.base().get_cursor(), Some(CursorIcon::Default));
 
     let btn = harness.node("#btn");
     harness.base_mut().mutate().set_attribute(

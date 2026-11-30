@@ -1,9 +1,7 @@
 use crate::Document;
-use crate::document::{ActivePointerRecord, CaptureTarget};
-use crate::events::DragMode;
 use blitz_traits::events::{
-    BlitzPointerEvent, DomEvent, DomEventData, EventDispatchSource, EventState, MouseEventButtons,
-    Point, PointerCoords, UiEvent,
+    BlitzDragDataStoreMode, BlitzDragEvent, BlitzDragOperation, BlitzPointerEvent, DomEvent,
+    DomEventData, EventDispatchSource, EventState, Point, PointerCoords, UiEvent,
 };
 use blitz_traits::node_id::NodeId;
 
@@ -41,302 +39,67 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
     }
 
     pub fn handle_pointer_move(&mut self, event: &BlitzPointerEvent) -> Option<NodeId> {
-        let pointer_id = self.upsert_active_pointer(event, event.buttons);
-        if event.is_mouse() && event.buttons.is_empty() {
-            self.doc
-                .inner_mut()
-                .pending_pointer_capture_targets
-                .remove(&pointer_id);
+        let mut doc = self.doc.inner_mut();
+
+        let prev_hover_node_id = doc.hover_node_id;
+        let changed = doc.set_pointer_hover_to(event.id, event.page_x(), event.page_y());
+        let hover_node_id = doc.hover_node_id;
+
+        drop(doc);
+
+        if !changed {
+            return prev_hover_node_id;
         }
-        self.update_pointer_target_and_hover(pointer_id, event)
+
+        self.dispatch_hover_change(prev_hover_node_id, hover_node_id, event);
+
+        hover_node_id
     }
 
     /// End hover when the pointer leaves the document, dispatching out/leave
     /// events to the previously hovered chain
     pub fn handle_pointer_leave(&mut self, event: &BlitzPointerEvent) {
-        let pointer_id = self.upsert_active_pointer(event, event.buttons);
-        if event.buttons.is_empty() {
-            self.doc
-                .inner_mut()
-                .pending_pointer_capture_targets
-                .remove(&pointer_id);
-            self.process_pending_pointer_capture(pointer_id, event);
+        let mut doc = self.doc.inner_mut();
+        let prev_hover_node_id = doc.hover_node_id;
+        doc.clear_hover();
+        if event.is_mouse() {
+            doc.last_mouse_move = None;
         }
+        drop(doc);
 
-        if self
-            .doc
-            .inner()
-            .active_capture_node_by_dom_id(pointer_id)
-            .is_some()
-        {
-            return;
-        }
-
-        let prev_hover_node_id = {
-            let mut doc = self.doc.inner_mut();
-            let prev = doc
-                .hover_node_id
-                .and_then(|id| doc.nearest_connected_element(id));
-            doc.clear_hover();
-            prev
-        };
-
-        let prev_under_pointer = {
-            let mut doc = self.doc.inner_mut();
-            doc.active_pointers
-                .get_mut(&pointer_id)
-                .and_then(|record| record.element_under_pointer.take())
-                .or(prev_hover_node_id)
-        };
-
-        self.dispatch_hover_change(prev_under_pointer, None, event);
-
-        if !event.is_mouse() {
-            self.remove_active_pointer(pointer_id);
-        }
+        self.dispatch_hover_change(prev_hover_node_id, None, event);
     }
 
     fn is_redundant_mouse_pointer_move(&self, event: &BlitzPointerEvent) -> bool {
         if !event.is_mouse() {
             return false;
         }
-
-        let pointer_id = event.id.to_dom_pointer_id();
         let doc = self.doc.inner();
         if doc.last_client_pointer_position.is_none() {
             return false;
         }
-        let Some(record) = doc.active_pointers.get(&pointer_id) else {
+        let Some(prev) = &doc.last_mouse_move else {
             return false;
         };
-
-        record.is_primary == event.is_primary
-            && record.buttons == event.buttons
-            && record.last_event.client_x() == event.client_x()
-            && record.last_event.client_y() == event.client_y()
-            && record.last_event.details.pressure == event.details.pressure
-            && record.last_event.details.tangential_pressure == event.details.tangential_pressure
-            && record.last_event.details.tilt_x == event.details.tilt_x
-            && record.last_event.details.tilt_y == event.details.tilt_y
-            && record.last_event.details.twist == event.details.twist
-            && record.last_event.details.altitude == event.details.altitude
-            && record.last_event.details.azimuth == event.details.azimuth
+        prev.is_primary == event.is_primary
+            && prev.buttons == event.buttons
+            && prev.client_x() == event.client_x()
+            && prev.client_y() == event.client_y()
+            && prev.details.pressure == event.details.pressure
+            && prev.details.tangential_pressure == event.details.tangential_pressure
+            && prev.details.tilt_x == event.details.tilt_x
+            && prev.details.tilt_y == event.details.tilt_y
+            && prev.details.twist == event.details.twist
+            && prev.details.altitude == event.details.altitude
+            && prev.details.azimuth == event.details.azimuth
     }
 
-    fn upsert_active_pointer(
-        &mut self,
-        event: &BlitzPointerEvent,
-        active_buttons: MouseEventButtons,
-    ) -> i32 {
-        let pointer_id = event.id.to_dom_pointer_id();
-        let mut stored_event = event.clone();
-        stored_event.buttons = active_buttons;
-        stored_event.active_pointers = Default::default();
-
-        let mut doc = self.doc.inner_mut();
-        let initial_under_pointer = if event.is_mouse() {
-            doc.hover_node_id
-                .and_then(|id| doc.nearest_connected_element(id))
-        } else {
-            None
-        };
-        doc.active_pointers
-            .entry(pointer_id)
-            .and_modify(|record| {
-                record.id = event.id;
-                record.is_primary = event.is_primary;
-                record.buttons = active_buttons;
-                record.last_event = stored_event.clone();
-            })
-            .or_insert(ActivePointerRecord {
-                id: event.id,
-                is_primary: event.is_primary,
-                buttons: active_buttons,
-                last_event: stored_event,
-                element_under_pointer: initial_under_pointer,
-            });
-        pointer_id
-    }
-
-    fn remove_active_pointer(&mut self, pointer_id: i32) {
-        let mut doc = self.doc.inner_mut();
-        doc.active_pointers.remove(&pointer_id);
-        doc.pending_pointer_capture_targets.remove(&pointer_id);
-        doc.pointer_capture_targets.remove(&pointer_id);
-    }
-
-    fn resolve_target_or_root(&self, target: Option<NodeId>) -> Option<NodeId> {
-        target.or_else(|| self.doc.inner().try_root_element().map(|el| el.id))
-    }
-
-    fn set_element_under_pointer(
-        &mut self,
-        pointer_id: i32,
-        next_target: Option<NodeId>,
-        event: &BlitzPointerEvent,
-    ) {
-        let (prev_target, next_target) = {
-            let mut doc = self.doc.inner_mut();
-            let next_target = next_target.and_then(|id| doc.nearest_connected_element(id));
-            let Some(record) = doc.active_pointers.get_mut(&pointer_id) else {
-                return;
-            };
-            let prev = record.element_under_pointer;
-            if prev == next_target {
-                return;
-            }
-            record.element_under_pointer = next_target;
-            (prev, next_target)
-        };
-
-        self.dispatch_hover_change(prev_target, next_target, event);
-    }
-
-    fn process_pending_pointer_capture(&mut self, pointer_id: i32, event: &BlitzPointerEvent) {
-        let (old_capture, initial_pending) = {
-            let mut doc = self.doc.inner_mut();
-            let old = doc.pointer_capture_targets.get(&pointer_id).copied();
-            let pending = doc
-                .pending_pointer_capture_targets
-                .get(&pointer_id)
-                .copied();
-
-            match (old, pending) {
-                (None, None) => return,
-                (
-                    Some(CaptureTarget::Connected {
-                        target: old_target,
-                        explicit: old_explicit,
-                    }),
-                    Some(pending_capture),
-                ) if old_target == pending_capture.target => {
-                    if old_explicit != pending_capture.explicit {
-                        doc.pointer_capture_targets.insert(
-                            pointer_id,
-                            CaptureTarget::Connected {
-                                target: old_target,
-                                explicit: pending_capture.explicit,
-                            },
-                        );
-                    }
-                    return;
-                }
-                _ => (old, pending),
-            }
-        };
-
-        if let Some(old) = old_capture {
-            let lost_target = {
-                let mut doc = self.doc.inner_mut();
-                doc.pointer_capture_targets.remove(&pointer_id);
-                match old {
-                    CaptureTarget::Connected { target, .. } if doc.is_connected_element(target) => {
-                        target
-                    }
-                    _ => doc.root_node_id,
-                }
-            };
-            self.handle_dom_event(DomEvent::new(
-                lost_target,
-                DomEventData::LostPointerCapture(event.clone()),
-                EventDispatchSource::UserAgent,
-            ));
+    fn record_mouse_event(&mut self, event: &BlitzPointerEvent) {
+        if event.is_mouse() {
+            let mut stored = event.clone();
+            stored.active_pointers = Default::default();
+            self.doc.inner_mut().last_mouse_move = Some(stored);
         }
-
-        if initial_pending.is_none() {
-            return;
-        }
-
-        let current_pending = {
-            let doc = self.doc.inner();
-            doc.pending_pointer_capture_targets
-                .get(&pointer_id)
-                .copied()
-                .filter(|pending| doc.is_connected_element(pending.target))
-        };
-
-        let Some(captured) = current_pending else {
-            return;
-        };
-
-        if event.is_primary || event.is_mouse() {
-            self.doc.inner_mut().set_hover_to_captured_node(
-                captured.target,
-                event.page_x(),
-                event.page_y(),
-            );
-        }
-        self.set_element_under_pointer(pointer_id, Some(captured.target), event);
-
-        self.doc.inner_mut().pointer_capture_targets.insert(
-            pointer_id,
-            CaptureTarget::Connected {
-                target: captured.target,
-                explicit: captured.explicit,
-            },
-        );
-
-        self.handle_dom_event(DomEvent::new(
-            captured.target,
-            DomEventData::GotPointerCapture(event.clone()),
-            EventDispatchSource::UserAgent,
-        ));
-
-        let disconnected_during_got = {
-            let mut doc = self.doc.inner_mut();
-            let disconnected = matches!(
-                doc.pointer_capture_targets.get(&pointer_id),
-                Some(CaptureTarget::DisconnectedPendingLostCapture)
-            ) || !doc.is_connected_element(captured.target);
-            if disconnected {
-                doc.pointer_capture_targets.remove(&pointer_id);
-                Some(doc.root_node_id)
-            } else {
-                None
-            }
-        };
-
-        if let Some(root_node_id) = disconnected_during_got {
-            self.handle_dom_event(DomEvent::new(
-                root_node_id,
-                DomEventData::LostPointerCapture(event.clone()),
-                EventDispatchSource::UserAgent,
-            ));
-        }
-    }
-
-    fn update_pointer_target_and_hover(
-        &mut self,
-        pointer_id: i32,
-        event: &BlitzPointerEvent,
-    ) -> Option<NodeId> {
-        self.process_pending_pointer_capture(pointer_id, event);
-
-        let captured_id = self.doc.inner().active_capture_node_by_dom_id(pointer_id);
-        if let Some(captured_id) = captured_id {
-            if event.is_primary || event.is_mouse() {
-                self.doc.inner_mut().set_hover_to_captured_node(
-                    captured_id,
-                    event.page_x(),
-                    event.page_y(),
-                );
-            }
-            self.set_element_under_pointer(pointer_id, Some(captured_id), event);
-            return Some(captured_id);
-        }
-
-        let hit_target = if event.is_primary || event.is_mouse() {
-            let mut doc = self.doc.inner_mut();
-            doc.set_hover_to(event.page_x(), event.page_y());
-            doc.hover_node_id
-        } else {
-            let doc = self.doc.inner();
-            doc.hit(event.page_x(), event.page_y())
-                .and_then(|hit| doc.nearest_non_anonymous_ancestor(hit.node_id))
-        };
-
-        self.set_element_under_pointer(pointer_id, hit_target, event);
-        hit_target
     }
 
     fn dispatch_hover_change(
@@ -345,13 +108,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         hover_node_id: Option<NodeId>,
         event: &BlitzPointerEvent,
     ) {
-        if prev_hover_node_id == hover_node_id {
-            return;
-        }
-
         let doc = self.doc.inner();
-        let prev_hover_node_id = prev_hover_node_id.filter(|&id| doc.nodes.contains_key(id));
-        let hover_node_id = hover_node_id.filter(|&id| doc.nodes.contains_key(id));
         let mut old_chain = prev_hover_node_id
             .map(|id| doc.node_chain(id))
             .unwrap_or_default();
@@ -395,9 +152,6 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 .unwrap_or(&[])
                 .iter()
             {
-                if !self.doc.inner().nodes.contains_key(*node_id) {
-                    continue;
-                }
                 self.handle_dom_event(DomEvent::new(
                     *node_id,
                     DomEventData::PointerLeave(event.clone()),
@@ -413,9 +167,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             }
         }
 
-        if let Some(target) = hover_node_id
-            && self.doc.inner().nodes.contains_key(target)
-        {
+        if let Some(target) = hover_node_id {
             self.handle_dom_event(DomEvent::new(
                 target,
                 DomEventData::PointerOver(event.clone()),
@@ -436,9 +188,6 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 .unwrap_or(&[])
                 .iter()
             {
-                if !self.doc.inner().nodes.contains_key(*node_id) {
-                    continue;
-                }
                 self.handle_dom_event(DomEvent::new(
                     *node_id,
                     DomEventData::PointerEnter(event.clone()),
@@ -456,302 +205,297 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         }
     }
 
+    /// Move the drag target to the node under a drag, dispatching `dragenter` to the new
+    /// target and then `dragleave` to the old one
+    fn handle_drag_move(&mut self, event: &BlitzDragEvent) -> Option<NodeId> {
+        let mut doc = self.doc.inner_mut();
+        let prev_target = doc
+            .drag_target_node_id
+            .filter(|id| doc.get_node(*id).is_some());
+        let target = doc
+            .hit(event.page_x(), event.page_y())
+            .and_then(|hit| doc.nearest_non_anonymous_ancestor(hit.node_id))
+            .or_else(|| doc.try_root_element().map(|el| el.id));
+        doc.drag_target_node_id = target;
+        drop(doc);
+
+        if target != prev_target {
+            if let Some(target) = target {
+                self.handle_dom_event(DomEvent::new(
+                    target,
+                    DomEventData::DragEnter(event.clone()),
+                    EventDispatchSource::Input,
+                ));
+            }
+            if let Some(prev_target) = prev_target {
+                self.handle_dom_event(DomEvent::new(
+                    prev_target,
+                    DomEventData::DragLeave(event.clone()),
+                    EventDispatchSource::Input,
+                ));
+            }
+        }
+
+        target
+    }
+
+    /// End a drag over the document without a drop, dispatching `dragleave` to the
+    /// drag target
+    fn handle_drag_leave(&mut self, event: &BlitzDragEvent) {
+        let mut doc = self.doc.inner_mut();
+        let target = doc
+            .drag_target_node_id
+            .take()
+            .filter(|id| doc.get_node(*id).is_some());
+        drop(doc);
+
+        if let Some(target) = target {
+            self.handle_dom_event(DomEvent::new(
+                target,
+                DomEventData::DragLeave(event.clone()),
+                EventDispatchSource::Input,
+            ));
+        }
+    }
+
     pub fn handle_ui_event(&mut self, event: UiEvent) {
         // Events queued on the document since a driver last ran come before the new event
         self.flush_pending_events();
-        let (hover_node_id, focussed_node_id, prev_hover) = {
-            let doc = self.doc.inner();
-            (doc.hover_node_id, doc.focus_node_id, doc.hover_state())
-        };
+
+        let doc = self.doc.inner();
+
+        // A non-hovering pointer (finger) ends hover once it is lifted or cancelled
+        let mut hover_end_event = None;
+        // Lifting or cancelling a pointer ends its capture
+        let mut capture_end_event = None;
+        let mut hover_node_id = doc.hover_node_id;
+        let focussed_node_id = doc.focus_node_id;
+        let mut drag_target = None;
+        let prev_hover = doc.hover_state();
+        drop(doc);
 
         // A document the pointer has left has no say over the cursor
         let is_leave = matches!(event, UiEvent::PointerLeave(_));
 
+        // Update document input state (hover, focus, active, etc)
+        match &event {
+            UiEvent::PointerMove(event) => {
+                if self.is_redundant_mouse_pointer_move(event) {
+                    return;
+                }
+                self.record_mouse_event(event);
+                hover_node_id = self.handle_pointer_move(event);
+            }
+            UiEvent::PointerDown(event) => {
+                if event.is_mouse() {
+                    self.doc.inner_mut().last_mouse_move = None;
+                }
+                hover_node_id = self.handle_pointer_move(event);
+                let mut doc = self.doc.inner_mut();
+                doc.active_node();
+                doc.set_mousedown_node_id(hover_node_id);
+            }
+            UiEvent::PointerUp(event) => {
+                if event.is_mouse() {
+                    self.doc.inner_mut().last_mouse_move = None;
+                }
+                hover_node_id = self.handle_pointer_move(event);
+                let mut doc = self.doc.inner_mut();
+                doc.unactive_node();
+                capture_end_event = Some(event.clone());
+
+                if event.is_primary && event.is_finger() {
+                    hover_end_event = Some(event.clone());
+                }
+            }
+            UiEvent::PointerCancel(event) => {
+                if event.is_mouse() {
+                    self.doc.inner_mut().last_mouse_move = None;
+                }
+                hover_node_id = self.handle_pointer_move(event);
+                let mut doc = self.doc.inner_mut();
+                doc.unactive_node();
+                capture_end_event = Some(event.clone());
+
+                if event.is_primary && event.is_finger() {
+                    hover_end_event = Some(event.clone());
+                }
+            }
+            // A captured pointer keeps hovering its capture target outside the document
+            UiEvent::PointerLeave(event)
+                if self.doc.inner().pointer_capture_target(event.id).is_some() =>
+            {
+                return;
+            }
+            UiEvent::PointerLeave(event) => {
+                self.handle_pointer_leave(event);
+                hover_node_id = None;
+            }
+            UiEvent::DragOver(event) => {
+                // `dragenter` and `dragover` start out proposing the operation the
+                // source prefers. The data itself can't be read until the drop.
+                let mut data_transfer = event.data_transfer_mut();
+                data_transfer.set_mode(BlitzDragDataStoreMode::Protected);
+                let drop_effect = data_transfer.default_drop_effect(data_transfer.drop_effect());
+                data_transfer.set_drop_effect(drop_effect);
+                drop(data_transfer);
+
+                drag_target = self.handle_drag_move(event);
+
+                // Nothing to drop on rejects the drop. Otherwise `dragover` starts from
+                // the same `dropEffect` that `dragenter` did.
+                let drop_effect = match drag_target {
+                    Some(_) => drop_effect,
+                    None => BlitzDragOperation::None,
+                };
+                event.data_transfer_mut().set_drop_effect(drop_effect);
+            }
+            // A drop goes to the node that the last `DragOver` accepted it for, not to
+            // whatever is under the pointer now
+            UiEvent::Drop(event) => {
+                let mut doc = self.doc.inner_mut();
+                drag_target = doc
+                    .drag_target_node_id
+                    .take()
+                    .filter(|id| doc.get_node(*id).is_some());
+                drop(doc);
+
+                if drag_target.is_none() {
+                    event
+                        .data_transfer_mut()
+                        .set_drop_effect(BlitzDragOperation::None);
+                    return;
+                }
+            }
+            UiEvent::DragLeave(event) => {
+                self.handle_drag_leave(event);
+                return;
+            }
+            _ => {}
+        };
+
+        let target = match event {
+            UiEvent::PointerMove(_) => hover_node_id,
+            UiEvent::PointerUp(_) => hover_node_id,
+            UiEvent::PointerDown(_) => hover_node_id,
+            UiEvent::PointerCancel(_) => hover_node_id,
+            UiEvent::PointerLeave(_) => hover_node_id,
+            UiEvent::Wheel(_) => hover_node_id,
+            UiEvent::KeyUp(_) => focussed_node_id,
+            UiEvent::KeyDown(_) => focussed_node_id,
+            UiEvent::Ime(_) => focussed_node_id,
+            UiEvent::Paste(_) => focussed_node_id,
+            UiEvent::AppleStandardKeybinding(_) => focussed_node_id,
+            UiEvent::DragOver(_) => drag_target,
+            UiEvent::DragLeave(_) => drag_target,
+            UiEvent::Drop(_) => drag_target,
+        };
+        // Fall back to the root element. A document without a root element (e.g. an
+        // empty iframe sub-document) has no event target, so there is nothing to do.
+        let Some(target) = target.or_else(|| self.doc.inner().try_root_element().map(|el| el.id))
+        else {
+            return;
+        };
+
         match event {
             UiEvent::PointerMove(data) => {
-                if self.is_redundant_mouse_pointer_move(&data) {
-                    let pointer_id = data.id.to_dom_pointer_id();
-                    self.process_pending_pointer_capture(pointer_id, &data);
-                } else {
-                    let effective_target = self.handle_pointer_move(&data);
-                    if let Some(target) = self.resolve_target_or_root(effective_target) {
-                        self.handle_pointer_event(
-                            target,
-                            data,
-                            DomEventData::PointerMove,
-                            Some(DomEventData::MouseMove),
-                            DomEventData::TouchMove,
-                        );
-                    }
-                }
+                self.handle_input_pointer_event(target, DomEventData::PointerMove(data))
             }
-            UiEvent::PointerDown(mut data) => {
-                let trigger_mask = MouseEventButtons::from(data.button);
-                let other_held = if data.is_finger() {
-                    MouseEventButtons::None
-                } else {
-                    data.buttons.difference(trigger_mask)
-                };
-                let is_chorded = !other_held.is_empty();
-                let active_buttons = if data.buttons.is_empty() {
-                    trigger_mask
-                } else {
-                    data.buttons | trigger_mask
-                };
-                data.buttons = active_buttons;
-
-                let pointer_id = self.upsert_active_pointer(&data, active_buttons);
-                let effective_target = self.update_pointer_target_and_hover(pointer_id, &data);
-                let resolved_target = self.resolve_target_or_root(effective_target);
-
-                if !is_chorded {
-                    let mut doc = self.doc.inner_mut();
-                    doc.active_node();
-                    doc.set_mousedown_node_id(resolved_target);
-                    if data.is_finger()
-                        && let Some(target_id) = effective_target
-                    {
-                        doc.set_implicit_pointer_capture(target_id, pointer_id);
-                    }
-                }
-
-                if let Some(target) = resolved_target {
-                    if is_chorded {
-                        self.handle_pointer_event(
-                            target,
-                            data,
-                            DomEventData::PointerMove,
-                            Some(DomEventData::MouseDown),
-                            DomEventData::TouchMove,
-                        );
-                    } else {
-                        self.handle_pointer_event(
-                            target,
-                            data,
-                            DomEventData::PointerDown,
-                            Some(DomEventData::MouseDown),
-                            DomEventData::TouchStart,
-                        );
-                    }
-                }
+            UiEvent::PointerUp(data) => {
+                self.handle_input_pointer_event(target, DomEventData::PointerUp(data))
             }
-            UiEvent::PointerUp(mut data) => {
-                let trigger_mask = MouseEventButtons::from(data.button);
-                let other_held = if data.is_finger() {
-                    MouseEventButtons::None
-                } else {
-                    data.buttons.difference(trigger_mask)
-                };
-                let is_chorded = !other_held.is_empty();
-                data.buttons = other_held;
-
-                let pointer_id = self.upsert_active_pointer(&data, other_held);
-                let effective_target = self.update_pointer_target_and_hover(pointer_id, &data);
-
-                if is_chorded {
-                    if let Some(target) = self.resolve_target_or_root(effective_target) {
-                        self.handle_pointer_event(
-                            target,
-                            data,
-                            DomEventData::PointerMove,
-                            Some(DomEventData::MouseUp),
-                            DomEventData::TouchMove,
-                        );
-                    }
-                } else {
-                    self.doc.inner_mut().unactive_node();
-
-                    if let Some(target) = self.resolve_target_or_root(effective_target) {
-                        let mut ptr_event = DomEvent::new(
-                            target,
-                            DomEventData::PointerUp(data.clone()),
-                            EventDispatchSource::Input,
-                        );
-                        let mut event_state =
-                            self.run_handler_event(&mut ptr_event, EventState::default());
-
-                        if !event_state.is_cancelled() {
-                            if data.is_mouse() {
-                                let mut mouse_event = DomEvent::new(
-                                    target,
-                                    DomEventData::MouseUp(data.clone()),
-                                    EventDispatchSource::Input,
-                                );
-                                event_state = self.run_handler_event(&mut mouse_event, event_state);
-                            } else if data.is_finger() || data.is_pen() {
-                                let mut touch_event = DomEvent::new(
-                                    target,
-                                    DomEventData::TouchEnd(data.clone()),
-                                    EventDispatchSource::Input,
-                                );
-                                event_state = self.run_handler_event(&mut touch_event, event_state);
-                            }
-                        }
-
-                        let captured_click_target =
-                            self.doc.inner().active_capture_node_by_dom_id(pointer_id);
-                        self.doc
-                            .inner_mut()
-                            .pending_pointer_capture_targets
-                            .remove(&pointer_id);
-                        self.process_pending_pointer_capture(pointer_id, &data);
-
-                        {
-                            let mut doc = self.doc.inner_mut();
-                            let mousedown_node_id = doc.mousedown_node_id.take();
-                            let click_target = if let Some(captured_id) = captured_click_target {
-                                mousedown_node_id
-                                    .is_some()
-                                    .then_some(captured_id)
-                                    .filter(|&id| doc.is_connected_element(id))
-                            } else if let Some(down_id) = mousedown_node_id {
-                                let release_id = doc
-                                    .active_pointers
-                                    .get(&pointer_id)
-                                    .and_then(|record| record.element_under_pointer)
-                                    .or(effective_target)
-                                    .or(Some(target));
-                                release_id
-                                    .and_then(|up_id| doc.common_element_ancestor(down_id, up_id))
-                            } else {
-                                None
-                            };
-                            doc.pending_click_target = Some(click_target);
-                        }
-
-                        self.run_default_action(&mut ptr_event, event_state.is_cancelled());
-                        self.flush_pending_events();
-                    } else {
-                        self.doc
-                            .inner_mut()
-                            .pending_pointer_capture_targets
-                            .remove(&pointer_id);
-                        self.process_pending_pointer_capture(pointer_id, &data);
-                        let mut doc = self.doc.inner_mut();
-                        doc.mousedown_node_id = None;
-                        doc.drag_mode.take();
-                    }
-
-                    if data.is_finger() {
-                        if data.is_primary {
-                            self.doc.inner_mut().clear_hover();
-                        }
-                        self.set_element_under_pointer(pointer_id, None, &data);
-                        self.remove_active_pointer(pointer_id);
-                    } else {
-                        self.update_pointer_target_and_hover(pointer_id, &data);
-                    }
-                }
+            UiEvent::PointerDown(data) => {
+                self.handle_input_pointer_event(target, DomEventData::PointerDown(data))
             }
-            UiEvent::PointerCancel(mut data) => {
-                data.buttons = MouseEventButtons::None;
-                let pointer_id = self.upsert_active_pointer(&data, MouseEventButtons::None);
-                let effective_target = self.update_pointer_target_and_hover(pointer_id, &data);
-
-                {
-                    let mut doc = self.doc.inner_mut();
-                    doc.unactive_node();
-                    doc.drag_mode = DragMode::None;
-                    doc.mousedown_node_id = None;
-                }
-
-                if let Some(target) = self.resolve_target_or_root(effective_target) {
-                    // `pointercancel` has no mouse-compatibility event, but does
-                    // generate a `touchcancel` for touch-like inputs.
-                    self.handle_pointer_event(
-                        target,
-                        data.clone(),
-                        DomEventData::PointerCancel,
-                        None::<fn(BlitzPointerEvent) -> DomEventData>,
-                        DomEventData::TouchCancel,
-                    );
-                }
-
-                self.doc
-                    .inner_mut()
-                    .pending_pointer_capture_targets
-                    .remove(&pointer_id);
-                self.process_pending_pointer_capture(pointer_id, &data);
-
-                if data.is_finger() {
-                    if data.is_primary {
-                        self.doc.inner_mut().clear_hover();
-                    }
-                    self.set_element_under_pointer(pointer_id, None, &data);
-                    self.remove_active_pointer(pointer_id);
-                }
+            UiEvent::PointerCancel(data) => {
+                self.handle_input_pointer_event(target, DomEventData::PointerCancel(data))
             }
-            UiEvent::PointerLeave(data) => {
-                self.handle_pointer_leave(&data);
-            }
+            // Out/leave events were dispatched by `handle_pointer_leave`
+            UiEvent::PointerLeave(_) => {}
             UiEvent::Wheel(data) => {
-                if let Some(target) = self.resolve_target_or_root(hover_node_id) {
-                    let mut doc = self.doc.inner_mut();
-                    let mut gesture = doc.wheel_gesture;
-                    let (target, cancelable) = gesture.begin_wheel_dispatch(&doc, &data, target);
-                    doc.wheel_gesture = gesture;
-                    drop(doc);
-                    let mut dom_event = DomEvent::new(
-                        target,
-                        DomEventData::Wheel(data),
-                        EventDispatchSource::Input,
-                    );
-                    dom_event.cancelable = cancelable;
-                    self.handle_dom_event(dom_event);
-                }
+                let mut doc = self.doc.inner_mut();
+                let mut gesture = doc.wheel_gesture;
+                let (target, cancelable) = gesture.begin_wheel_dispatch(&doc, &data, target);
+                doc.wheel_gesture = gesture;
+                drop(doc);
+                let mut dom_event = DomEvent::new(
+                    target,
+                    DomEventData::Wheel(data),
+                    EventDispatchSource::Input,
+                );
+                dom_event.cancelable = cancelable;
+                self.handle_dom_event(dom_event);
             }
-            UiEvent::KeyUp(data) => {
-                if let Some(target) = self.resolve_target_or_root(focussed_node_id) {
-                    self.handle_dom_event(DomEvent::new(
-                        target,
-                        DomEventData::KeyUp(data),
-                        EventDispatchSource::Input,
-                    ));
-                }
-            }
+            UiEvent::KeyUp(data) => self.handle_dom_event(DomEvent::new(
+                target,
+                DomEventData::KeyUp(data),
+                EventDispatchSource::Input,
+            )),
             UiEvent::KeyDown(data) => {
-                if data.key == keyboard_types::Key::Named(keyboard_types::NamedKey::Escape) {
-                    self.doc.inner_mut().clear_keyboard_active_node();
-                }
                 self.doc.inner_mut().note_keydown_modality(&data);
-                if let Some(target) = self.resolve_target_or_root(focussed_node_id) {
-                    self.handle_dom_event(DomEvent::new(
-                        target,
-                        DomEventData::KeyDown(data),
-                        EventDispatchSource::Input,
-                    ));
-                }
+                self.handle_dom_event(DomEvent::new(
+                    target,
+                    DomEventData::KeyDown(data),
+                    EventDispatchSource::Input,
+                ));
             }
             UiEvent::Ime(data) => {
                 self.doc.inner_mut().note_ime_modality(&data);
-                if let Some(target) = self.resolve_target_or_root(focussed_node_id) {
-                    self.handle_dom_event(DomEvent::new(
-                        target,
-                        DomEventData::Ime(data),
-                        EventDispatchSource::Input,
-                    ));
-                }
+                self.handle_dom_event(DomEvent::new(
+                    target,
+                    DomEventData::Ime(data),
+                    EventDispatchSource::Input,
+                ));
             }
             UiEvent::Paste(text) => {
-                if self.resolve_target_or_root(focussed_node_id).is_some() {
-                    super::ime::handle_ime_event(
-                        &mut self.doc.inner_mut(),
-                        blitz_traits::events::BlitzImeEvent::Commit(text),
-                    );
-                    self.flush_pending_events();
-                }
+                super::ime::handle_ime_event(
+                    &mut self.doc.inner_mut(),
+                    blitz_traits::events::BlitzImeEvent::Commit(text),
+                );
+                self.flush_pending_events();
             }
             UiEvent::AppleStandardKeybinding(data) => {
-                if let Some(target) = self.resolve_target_or_root(focussed_node_id) {
-                    let mut dom_event = DomEvent::new(
-                        target,
-                        DomEventData::AppleStandardKeybinding(data),
-                        EventDispatchSource::Input,
-                    );
-                    self.run_default_action(&mut dom_event, false);
-                    self.flush_pending_events();
-                }
+                let mut dom_event = DomEvent::new(
+                    target,
+                    DomEventData::AppleStandardKeybinding(data),
+                    EventDispatchSource::Input,
+                );
+                self.run_default_action(&mut dom_event, false);
+                self.flush_pending_events();
             }
+            UiEvent::DragOver(data) => self.handle_dom_event(DomEvent::new(
+                target,
+                DomEventData::DragOver(data),
+                EventDispatchSource::Input,
+            )),
+            // `dragleave` was dispatched by `handle_drag_leave`
+            UiEvent::DragLeave(_) => {}
+            UiEvent::Drop(data) => {
+                // The last `dragover` left the operation a drop would perform in
+                // `dropEffect`. A drop that nothing accepted is a drag that left.
+                let accepted = data.data_transfer().drop_effect() != BlitzDragOperation::None;
+                let data = if accepted {
+                    data.data_transfer_mut()
+                        .set_mode(BlitzDragDataStoreMode::ReadOnly);
+                    DomEventData::Drop(data)
+                } else {
+                    DomEventData::DragLeave(data)
+                };
+                self.handle_dom_event(DomEvent::new(target, data, EventDispatchSource::Input));
+            }
+        };
+
+        // The pointer goes back to hovering whatever is under it
+        if let Some(event) = capture_end_event
+            && self.doc.inner_mut().release_pointer_capture(event.id, None)
+        {
+            self.handle_pointer_move(&event);
+            self.flush_pending_events();
+        }
+
+        // Update document input state (hover, focus, active, etc)
+        if let Some(event) = hover_end_event {
+            self.handle_pointer_leave(&event);
         }
 
         // Update the cursor once the event (including any forwarding to a
@@ -784,44 +528,9 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         self.flush_pending_events();
     }
 
-    fn handle_pointer_event(
-        &mut self,
-        target: NodeId,
-        data: BlitzPointerEvent,
-        make_ptr_data: impl FnOnce(BlitzPointerEvent) -> DomEventData,
-        make_mouse_data: Option<impl FnOnce(BlitzPointerEvent) -> DomEventData>,
-        make_touch_data: impl FnOnce(BlitzPointerEvent) -> DomEventData,
-    ) {
-        let mut ptr_event = DomEvent::new(
-            target,
-            make_ptr_data(data.clone()),
-            EventDispatchSource::Input,
-        );
-        let mut event_state = EventState::default();
-        event_state = self.run_handler_event(&mut ptr_event, event_state);
-
-        // Generate the corresponding compatibility event (mouse events for the
-        // mouse, touch events for fingers and pen/stylus input) and expose it to
-        // script. The default action is always run on the pointer event so that
-        // the shell layer and default actions remain pointer-based.
-        //
-        // `pointercancel` has no mouse equivalent, so `make_mouse_data` is `None`
-        // in that case and no mouse event is generated.
-        if !event_state.is_cancelled() {
-            if data.is_mouse() {
-                if let Some(make_mouse_data) = make_mouse_data {
-                    let mut mouse_event =
-                        DomEvent::new(target, make_mouse_data(data), EventDispatchSource::Input);
-                    event_state = self.run_handler_event(&mut mouse_event, event_state);
-                }
-            } else if data.is_finger() || data.is_pen() {
-                let mut touch_event =
-                    DomEvent::new(target, make_touch_data(data), EventDispatchSource::Input);
-                event_state = self.run_handler_event(&mut touch_event, event_state);
-            }
-        }
-
-        self.run_default_action(&mut ptr_event, event_state.is_cancelled());
+    fn handle_input_pointer_event(&mut self, target: NodeId, data: DomEventData) {
+        let event = DomEvent::new(target, data, EventDispatchSource::Input);
+        self.doc.inner_mut().queue_event(event);
         self.flush_pending_events();
     }
 
@@ -948,7 +657,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             }
         };
 
-        // 1. W3C Pre-Dispatch Capture Phase Hook
+        // W3C Pre-Dispatch Capture Phase Hook
         {
             let doc = self.doc.inner();
             if let Some(hook) = doc.capture_hook().cloned() {
@@ -984,6 +693,12 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 self.adjust_element_coords(event.target, &data.coords, &mut data.element)
             }
             DomEventData::Wheel(data) => {
+                self.adjust_element_coords(event.target, &data.coords, &mut data.element)
+            }
+            DomEventData::DragEnter(data)
+            | DomEventData::DragOver(data)
+            | DomEventData::DragLeave(data)
+            | DomEventData::Drop(data) => {
                 self.adjust_element_coords(event.target, &data.coords, &mut data.element)
             }
             _ => {}

@@ -6,8 +6,8 @@ use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blitz_traits::{
     events::{
-        BlitzInputEvent, BlitzPointerEvent, BlitzPointerId, DomEventData, MouseEventButton,
-        MouseEventButtons,
+        BlitzInputEvent, BlitzPointerEvent, DomEventData, MouseEventButton, MouseEventButtons,
+        PointerKind,
     },
     navigation::NavigationOptions,
 };
@@ -212,23 +212,20 @@ pub(crate) fn handle_pointermove(
 
     doc.wheel_gesture
         .on_pointer_move(event.client_x(), event.client_y());
-    let is_captured = doc.active_capture_node(event.id).is_some();
-    let explicit_capture = doc.has_explicit_pointer_capture(event.id);
-    let mut changed = if is_captured {
-        false
-    } else {
-        doc.set_hover_to(x, y)
-    };
+    let mut changed = doc.set_pointer_hover_to(event.id, x, y);
 
-    // Check if we've moved enough to be considered a selection drag (2px threshold)
-    if buttons != MouseEventButtons::None && doc.drag_mode == DragMode::None {
+    // Check if we've moved enough to be considered a selection drag (2px threshold).
+    // A captured pointer is being dragged by the application, so it doesn't select text.
+    if buttons != MouseEventButtons::None
+        && doc.drag_mode == DragMode::None
+        && doc.pointer_capture_target(event.id).is_none()
+    {
         let dx = x - doc.mousedown_position.x;
         let dy = y - doc.mousedown_position.y;
         if dx.abs() > 2.0 || dy.abs() > 2.0 {
-            match event.id {
-                BlitzPointerId::Mouse | BlitzPointerId::Pen => {
-                    if !explicit_capture
-                        && let Some(mousedown_node_id) = doc.mousedown_node_id
+            match event.id.kind() {
+                PointerKind::Mouse | PointerKind::Pen => {
+                    if let Some(mousedown_node_id) = doc.mousedown_node_id
                         && let Some(node) = doc.nodes.get(mousedown_node_id)
                     {
                         if let Some(style) = node.primary_styles() {
@@ -251,7 +248,7 @@ pub(crate) fn handle_pointermove(
                         }
                     }
                 }
-                BlitzPointerId::Finger(_) => {
+                PointerKind::Finger => {
                     let (allow_x, allow_y) = touch_action_pan_axes(doc, target);
                     // If `touch-action` forbids panning on both axes (e.g. `touch-action: none`)
                     // there is nothing to scroll, so don't enter the panning drag mode.

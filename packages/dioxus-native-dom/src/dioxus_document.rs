@@ -1,9 +1,9 @@
 //! Integration between Dioxus and Blitz
 use crate::NodeId;
 use crate::events::{
-    BlitzKeyboardData, NativeAnimationData, NativeConverter, NativeFocusData, NativeFormData,
-    NativeImageData, NativePointerData, NativeScrollData, NativeTouchData, NativeTransitionData,
-    NativeWheelData, NodeHandle,
+    BlitzKeyboardData, NativeAnimationData, NativeConverter, NativeDragData, NativeFocusData,
+    NativeFormData, NativeImageData, NativePointerData, NativeResizeData, NativeScrollData,
+    NativeTouchData, NativeTransitionData, NativeWheelData, NodeHandle,
 };
 use crate::mutation_writer::DioxusState;
 use crate::qual_name;
@@ -336,12 +336,12 @@ impl EventHandler for DioxusEventHandler<'_> {
             | DomEventData::PointerDown(mevent)
             | DomEventData::PointerUp(mevent)
             | DomEventData::PointerCancel(mevent)
+            | DomEventData::GotPointerCapture(mevent)
+            | DomEventData::LostPointerCapture(mevent)
             | DomEventData::PointerLeave(mevent)
             | DomEventData::PointerEnter(mevent)
             | DomEventData::PointerOver(mevent)
             | DomEventData::PointerOut(mevent)
-            | DomEventData::GotPointerCapture(mevent)
-            | DomEventData::LostPointerCapture(mevent)
             | DomEventData::MouseMove(mevent)
             | DomEventData::MouseDown(mevent)
             | DomEventData::MouseUp(mevent)
@@ -368,6 +368,7 @@ impl EventHandler for DioxusEventHandler<'_> {
 
             DomEventData::Scroll(sevent) => Some(wrap_event_data(NativeScrollData(sevent.clone()))),
             DomEventData::Wheel(wevent) => Some(wrap_event_data(NativeWheelData(wevent.clone()))),
+            DomEventData::Resize(revent) => Some(wrap_event_data(NativeResizeData(*revent))),
 
             DomEventData::Focus(_) => Some(wrap_event_data(NativeFocusData)),
             DomEventData::Blur(_) => Some(wrap_event_data(NativeFocusData)),
@@ -425,6 +426,11 @@ impl EventHandler for DioxusEventHandler<'_> {
             | DomEventData::TransitionCancel(e) => {
                 Some(wrap_event_data(NativeTransitionData(e.clone())))
             }
+
+            DomEventData::DragEnter(devent)
+            | DomEventData::DragOver(devent)
+            | DomEventData::DragLeave(devent)
+            | DomEventData::Drop(devent) => Some(wrap_event_data(NativeDragData(devent.clone()))),
         };
 
         let Some(event_data) = event_data else {
@@ -1262,7 +1268,7 @@ mod tests {
 
         fn pointer_evt(x: f32, y: f32, buttons: MouseEventButtons) -> BlitzPointerEvent {
             BlitzPointerEvent {
-                id: BlitzPointerId::Mouse,
+                id: BlitzPointerId::MOUSE,
                 is_primary: true,
                 coords: PointerCoords {
                     page_x: x,
@@ -1307,10 +1313,11 @@ mod tests {
                         onpointerdown: move |evt| {
                             let data = evt.data();
                             let pointer_id = data.pointer_id();
+                            let blitz_pid = BlitzPointerId::from_i32(pointer_id).unwrap();
                             let native = data.downcast::<NativePointerData>().unwrap();
                             let target = native.target_node_handle().unwrap();
-                            target.set_pointer_capture(pointer_id).unwrap();
-                            assert!(target.has_pointer_capture(pointer_id));
+                            assert!(target.set_pointer_capture(blitz_pid));
+                            assert!(target.has_pointer_capture(blitz_pid));
                             state_down
                                 .log
                                 .borrow_mut()
@@ -1380,16 +1387,16 @@ mod tests {
         )));
 
         let handle = state.slider_handle.borrow().clone().unwrap();
-        assert!(!handle.has_pointer_capture(1));
+        assert!(!handle.has_pointer_capture(BlitzPointerId::MOUSE));
 
         assert_eq!(
             *state.log.borrow(),
             vec![
-                "down:1",
-                "got:1",
+                "down:0",
+                "got:0",
                 "slider_move:150,80",
-                "up:1",
-                "lost:1",
+                "up:0",
+                "lost:0",
                 "other_move",
             ]
         );
@@ -1461,7 +1468,7 @@ mod tests {
         assert!(doc.inner.borrow().is_focus_visible(target_id));
 
         let ptr = BlitzPointerEvent {
-            id: BlitzPointerId::Mouse,
+            id: BlitzPointerId::MOUSE,
             is_primary: true,
             coords: PointerCoords {
                 page_x: 20.0,
@@ -1553,7 +1560,7 @@ mod tests {
         let second_handle = second_mounted.downcast::<NodeHandle>().unwrap();
 
         let ptr = BlitzPointerEvent {
-            id: BlitzPointerId::Mouse,
+            id: BlitzPointerId::MOUSE,
             is_primary: true,
             coords: PointerCoords {
                 page_x: 20.0,
@@ -1658,7 +1665,7 @@ mod tests {
             let x = (rect.x + rect.width / 2.0) as f32;
             let y = (rect.y + rect.height / 2.0) as f32;
             let ptr = BlitzPointerEvent {
-                id: BlitzPointerId::Mouse,
+                id: BlitzPointerId::MOUSE,
                 is_primary: true,
                 coords: PointerCoords {
                     page_x: x,

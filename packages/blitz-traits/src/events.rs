@@ -3,13 +3,16 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use atomic_refcell::AtomicRefCell;
+use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use bitflags::bitflags;
 use keyboard_types::{Code, Key, Location, Modifiers};
 use smol_str::SmolStr;
 
 use crate::NodeId;
 use crate::net::FormData;
+
+mod datatransfer;
+pub use datatransfer::*;
 
 #[derive(Default)]
 pub struct EventState {
@@ -73,6 +76,12 @@ pub enum UiEvent {
     Ime(BlitzImeEvent),
     AppleStandardKeybinding(SmolStr),
     Paste(String),
+    /// A drag has entered the document or moved within it
+    DragOver(BlitzDragEvent),
+    /// A drag has left the document or been cancelled
+    DragLeave(BlitzDragEvent),
+    /// A drag has been dropped on the document
+    Drop(BlitzDragEvent),
 }
 impl UiEvent {
     pub fn discriminant(&self) -> u8 {
@@ -148,12 +157,12 @@ pub enum DomEventKind {
     PointerDown,
     PointerUp,
     PointerCancel,
+    GotPointerCapture,
+    LostPointerCapture,
     PointerEnter,
     PointerLeave,
     PointerOver,
     PointerOut,
-    GotPointerCapture,
-    LostPointerCapture,
 
     MouseMove,
     MouseDown,
@@ -170,6 +179,7 @@ pub enum DomEventKind {
 
     Scroll,
     Wheel,
+    Resize,
 
     Click,
     ContextMenu,
@@ -191,6 +201,11 @@ pub enum DomEventKind {
 
     Load,
     Error,
+
+    DragEnter,
+    DragOver,
+    DragLeave,
+    Drop,
 
     AppleStandardKeybinding,
 
@@ -217,12 +232,12 @@ impl FromStr for DomEventKind {
             "pointerdown" => Ok(Self::PointerDown),
             "pointerup" => Ok(Self::PointerUp),
             "pointercancel" => Ok(Self::PointerCancel),
+            "gotpointercapture" => Ok(Self::GotPointerCapture),
+            "lostpointercapture" => Ok(Self::LostPointerCapture),
             "pointerenter" => Ok(Self::PointerEnter),
             "pointerleave" => Ok(Self::PointerLeave),
             "pointerover" => Ok(Self::PointerOver),
             "pointerout" => Ok(Self::PointerOut),
-            "gotpointercapture" => Ok(Self::GotPointerCapture),
-            "lostpointercapture" => Ok(Self::LostPointerCapture),
 
             "mousemove" => Ok(Self::MouseMove),
             "mousedown" => Ok(Self::MouseDown),
@@ -239,6 +254,7 @@ impl FromStr for DomEventKind {
 
             "scroll" => Ok(Self::Scroll),
             "wheel" => Ok(Self::Wheel),
+            "resize" => Ok(Self::Resize),
 
             "click" => Ok(Self::Click),
             "contextmenu" => Ok(Self::ContextMenu),
@@ -267,6 +283,10 @@ impl FromStr for DomEventKind {
             "transitioncancel" => Ok(Self::TransitionCancel),
             "load" => Ok(Self::Load),
             "error" => Ok(Self::Error),
+            "dragenter" => Ok(Self::DragEnter),
+            "dragover" => Ok(Self::DragOver),
+            "dragleave" => Ok(Self::DragLeave),
+            "drop" => Ok(Self::Drop),
             _ => Err(()),
         }
     }
@@ -279,12 +299,14 @@ pub enum DomEventData {
     PointerDown(BlitzPointerEvent),
     PointerUp(BlitzPointerEvent),
     PointerCancel(BlitzPointerEvent),
+    /// The target has started capturing the event's pointer
+    GotPointerCapture(BlitzPointerEvent),
+    /// The target has stopped capturing the event's pointer
+    LostPointerCapture(BlitzPointerEvent),
     PointerEnter(BlitzPointerEvent),
     PointerLeave(BlitzPointerEvent),
     PointerOver(BlitzPointerEvent),
     PointerOut(BlitzPointerEvent),
-    GotPointerCapture(BlitzPointerEvent),
-    LostPointerCapture(BlitzPointerEvent),
 
     MouseMove(BlitzPointerEvent),
     MouseDown(BlitzPointerEvent),
@@ -301,6 +323,7 @@ pub enum DomEventData {
 
     Scroll(BlitzScrollEvent),
     Wheel(BlitzWheelEvent),
+    Resize(BlitzResizeEvent),
 
     Click(BlitzPointerEvent),
     ContextMenu(BlitzPointerEvent),
@@ -322,6 +345,11 @@ pub enum DomEventData {
 
     Load,
     Error,
+
+    DragEnter(BlitzDragEvent),
+    DragOver(BlitzDragEvent),
+    DragLeave(BlitzDragEvent),
+    Drop(BlitzDragEvent),
 
     AppleStandardKeybinding(SmolStr),
 
@@ -352,12 +380,12 @@ impl DomEventData {
             Self::PointerDown { .. } => "pointerdown",
             Self::PointerUp { .. } => "pointerup",
             Self::PointerCancel { .. } => "pointercancel",
+            Self::GotPointerCapture { .. } => "gotpointercapture",
+            Self::LostPointerCapture { .. } => "lostpointercapture",
             Self::PointerEnter { .. } => "pointerenter",
             Self::PointerLeave { .. } => "pointerleave",
             Self::PointerOver { .. } => "pointerover",
             Self::PointerOut { .. } => "pointerout",
-            Self::GotPointerCapture { .. } => "gotpointercapture",
-            Self::LostPointerCapture { .. } => "lostpointercapture",
 
             Self::MouseMove { .. } => "mousemove",
             Self::MouseDown { .. } => "mousedown",
@@ -374,6 +402,7 @@ impl DomEventData {
 
             Self::Scroll { .. } => "scroll",
             Self::Wheel { .. } => "wheel",
+            Self::Resize { .. } => "resize",
 
             Self::Click { .. } => "click",
             Self::ContextMenu { .. } => "contextmenu",
@@ -396,6 +425,11 @@ impl DomEventData {
             Self::Load => "load",
             Self::Error => "error",
 
+            Self::DragEnter { .. } => "dragenter",
+            Self::DragOver { .. } => "dragover",
+            Self::DragLeave { .. } => "dragleave",
+            Self::Drop { .. } => "drop",
+
             Self::AppleStandardKeybinding { .. } => "applekeybinding",
 
             Self::AnimationStart { .. } => "animationstart",
@@ -416,12 +450,12 @@ impl DomEventData {
             Self::PointerDown { .. } => DomEventKind::PointerDown,
             Self::PointerUp { .. } => DomEventKind::PointerUp,
             Self::PointerCancel { .. } => DomEventKind::PointerCancel,
+            Self::GotPointerCapture { .. } => DomEventKind::GotPointerCapture,
+            Self::LostPointerCapture { .. } => DomEventKind::LostPointerCapture,
             Self::PointerEnter { .. } => DomEventKind::PointerEnter,
             Self::PointerLeave { .. } => DomEventKind::PointerLeave,
             Self::PointerOver { .. } => DomEventKind::PointerOver,
             Self::PointerOut { .. } => DomEventKind::PointerOut,
-            Self::GotPointerCapture { .. } => DomEventKind::GotPointerCapture,
-            Self::LostPointerCapture { .. } => DomEventKind::LostPointerCapture,
 
             Self::MouseMove { .. } => DomEventKind::MouseMove,
             Self::MouseDown { .. } => DomEventKind::MouseDown,
@@ -438,6 +472,7 @@ impl DomEventData {
 
             Self::Scroll { .. } => DomEventKind::Scroll,
             Self::Wheel { .. } => DomEventKind::Wheel,
+            Self::Resize { .. } => DomEventKind::Resize,
 
             Self::Click { .. } => DomEventKind::Click,
             Self::ContextMenu { .. } => DomEventKind::ContextMenu,
@@ -460,6 +495,11 @@ impl DomEventData {
             Self::Load => DomEventKind::Load,
             Self::Error => DomEventKind::Error,
 
+            Self::DragEnter { .. } => DomEventKind::DragEnter,
+            Self::DragOver { .. } => DomEventKind::DragOver,
+            Self::DragLeave { .. } => DomEventKind::DragLeave,
+            Self::Drop { .. } => DomEventKind::Drop,
+
             Self::AppleStandardKeybinding { .. } => DomEventKind::AppleStandardKeybinding,
 
             Self::AnimationStart { .. } => DomEventKind::AnimationStart,
@@ -480,12 +520,12 @@ impl DomEventData {
             Self::PointerDown { .. } => true,
             Self::PointerUp { .. } => true,
             Self::PointerCancel { .. } => false,
+            Self::GotPointerCapture { .. } => false,
+            Self::LostPointerCapture { .. } => false,
             Self::PointerEnter { .. } => false,
             Self::PointerLeave { .. } => false,
             Self::PointerOver { .. } => true,
             Self::PointerOut { .. } => true,
-            Self::GotPointerCapture { .. } => false,
-            Self::LostPointerCapture { .. } => false,
 
             Self::MouseMove { .. } => true,
             Self::MouseDown { .. } => true,
@@ -502,6 +542,7 @@ impl DomEventData {
 
             Self::Scroll { .. } => false,
             Self::Wheel { .. } => true,
+            Self::Resize { .. } => false,
 
             Self::Click { .. } => true,
             Self::ContextMenu { .. } => true,
@@ -524,6 +565,11 @@ impl DomEventData {
             Self::Load => false,
             Self::Error => false,
 
+            Self::DragEnter { .. } => true,
+            Self::DragOver { .. } => true,
+            Self::DragLeave { .. } => false,
+            Self::Drop { .. } => true,
+
             Self::AppleStandardKeybinding { .. } => true,
 
             Self::AnimationStart { .. }
@@ -543,12 +589,12 @@ impl DomEventData {
             Self::PointerDown { .. } => true,
             Self::PointerUp { .. } => true,
             Self::PointerCancel { .. } => true,
+            Self::GotPointerCapture { .. } => true,
+            Self::LostPointerCapture { .. } => true,
             Self::PointerEnter { .. } => false,
             Self::PointerLeave { .. } => false,
             Self::PointerOver { .. } => true,
             Self::PointerOut { .. } => true,
-            Self::GotPointerCapture { .. } => true,
-            Self::LostPointerCapture { .. } => true,
 
             Self::MouseMove { .. } => true,
             Self::MouseDown { .. } => true,
@@ -565,6 +611,7 @@ impl DomEventData {
 
             Self::Scroll { .. } => false,
             Self::Wheel { .. } => true,
+            Self::Resize { .. } => false,
 
             Self::Click { .. } => true,
             Self::ContextMenu { .. } => true,
@@ -587,6 +634,11 @@ impl DomEventData {
             Self::Load => false,
             Self::Error => false,
 
+            Self::DragEnter { .. } => true,
+            Self::DragOver { .. } => true,
+            Self::DragLeave { .. } => true,
+            Self::Drop { .. } => true,
+
             Self::AppleStandardKeybinding { .. } => false,
 
             Self::AnimationStart { .. }
@@ -598,6 +650,74 @@ impl DomEventData {
             | Self::TransitionEnd { .. }
             | Self::TransitionCancel { .. } => true,
         }
+    }
+}
+
+/// The data transfer of a drag, shared by every event of that drag
+pub type BlitzDataTransferArc = Arc<AtomicRefCell<BlitzDataTransfer>>;
+
+#[derive(Clone, Debug)]
+pub struct BlitzDragEvent {
+    pub coords: PointerCoords,
+    pub element: Point<f32>,
+    pub mods: Modifiers,
+    pub button: MouseEventButton,
+    pub buttons: MouseEventButtons,
+    pub data_transfer: BlitzDataTransferArc,
+}
+
+impl BlitzDragEvent {
+    /// A drag event at `coords`, with no modifiers or buttons pressed
+    pub fn new(coords: PointerCoords, data_transfer: BlitzDataTransfer) -> Self {
+        Self {
+            coords,
+            element: Point::default(),
+            mods: Modifiers::default(),
+            button: MouseEventButton::default(),
+            buttons: MouseEventButtons::default(),
+            data_transfer: Arc::new(AtomicRefCell::new(data_transfer)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn page_x(&self) -> f32 {
+        self.coords.page_x
+    }
+    #[inline(always)]
+    pub fn page_y(&self) -> f32 {
+        self.coords.page_y
+    }
+    #[inline(always)]
+    pub fn client_x(&self) -> f32 {
+        self.coords.client_x
+    }
+    #[inline(always)]
+    pub fn client_y(&self) -> f32 {
+        self.coords.client_y
+    }
+    #[inline(always)]
+    pub fn screen_x(&self) -> f32 {
+        self.coords.screen_x
+    }
+    #[inline(always)]
+    pub fn screen_y(&self) -> f32 {
+        self.coords.screen_y
+    }
+    #[inline(always)]
+    pub fn element_x(&self) -> f32 {
+        self.element.x
+    }
+    #[inline(always)]
+    pub fn element_y(&self) -> f32 {
+        self.element.y
+    }
+    #[inline(always)]
+    pub fn data_transfer(&self) -> AtomicRef<'_, BlitzDataTransfer> {
+        self.data_transfer.borrow()
+    }
+    #[inline(always)]
+    pub fn data_transfer_mut(&self) -> AtomicRefMut<'_, BlitzDataTransfer> {
+        self.data_transfer.borrow_mut()
     }
 }
 
@@ -613,39 +733,87 @@ pub struct HitResult {
     pub y: f32,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum PointerCaptureError {
-    NotFound,
-    InvalidState,
-}
-
-impl std::fmt::Display for PointerCaptureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => f.write_str("No active pointer with the given id is found."),
-            Self::InvalidState => {
-                f.write_str("Failed to execute pointer capture on a disconnected node.")
-            }
-        }
-    }
-}
-
-impl std::error::Error for PointerCaptureError {}
-
+/// The kind of device a [`BlitzPointerId`] belongs to
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum BlitzPointerId {
+pub enum PointerKind {
     Mouse,
     Pen,
-    Finger(u64),
+    Finger,
 }
 
+/// A pointer's DOM `pointerId`: 0 for the mouse, 1 for the pen and 2 or more for fingers
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BlitzPointerId(i32);
+
 impl BlitzPointerId {
-    #[inline]
-    pub fn to_dom_pointer_id(self) -> i32 {
-        match self {
-            Self::Mouse => 1,
-            Self::Pen => 2,
-            Self::Finger(id) => 3_i32.saturating_add(id.min((i32::MAX - 3) as u64) as i32),
+    const FIRST_FINGER_ID: i32 = 2;
+
+    pub const MOUSE: Self = Self(0);
+    pub const PEN: Self = Self(1);
+
+    /// The largest finger index [`BlitzPointerId::finger`] accepts, so that every DOM `pointerId` fits in an `i32`
+    pub const MAX_INDEX: u64 = (i32::MAX - Self::FIRST_FINGER_ID) as u64;
+
+    #[inline(always)]
+    pub const fn mouse() -> Self {
+        Self::MOUSE
+    }
+
+    #[inline(always)]
+    pub const fn pen() -> Self {
+        Self::PEN
+    }
+
+    /// The ID of the finger with the given index, placed after the mouse and pen IDs
+    #[inline(always)]
+    pub const fn finger(index: u64) -> Self {
+        debug_assert!(index <= Self::MAX_INDEX);
+        Self(index as i32 + Self::FIRST_FINGER_ID)
+    }
+
+    /// The pointer with the given DOM `pointerId` (the inverse of [`Self::as_i32`])
+    #[inline(always)]
+    pub const fn from_i32(id: i32) -> Option<Self> {
+        if id >= 0 { Some(Self(id)) } else { None }
+    }
+
+    /// The DOM `pointerId`
+    #[inline(always)]
+    pub const fn as_i32(self) -> i32 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub const fn kind(self) -> PointerKind {
+        match self.0 {
+            0 => PointerKind::Mouse,
+            1 => PointerKind::Pen,
+            _ => PointerKind::Finger,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_mouse(self) -> bool {
+        self.0 == Self::MOUSE.0
+    }
+
+    #[inline(always)]
+    pub const fn is_pen(self) -> bool {
+        self.0 == Self::PEN.0
+    }
+
+    #[inline(always)]
+    pub const fn is_finger(self) -> bool {
+        self.0 >= Self::FIRST_FINGER_ID
+    }
+
+    /// The index passed to [`Self::finger`], or `None` for the mouse and pen
+    #[inline(always)]
+    pub const fn finger_index(self) -> Option<u64> {
+        if self.is_finger() {
+            Some((self.0 - Self::FIRST_FINGER_ID) as u64)
+        } else {
+            None
         }
     }
 }
@@ -703,15 +871,15 @@ pub struct BlitzPointerEvent {
 impl BlitzPointerEvent {
     #[inline(always)]
     pub fn is_mouse(&self) -> bool {
-        matches!(self.id, BlitzPointerId::Mouse)
+        self.id.is_mouse()
     }
     #[inline(always)]
     pub fn is_pen(&self) -> bool {
-        matches!(self.id, BlitzPointerId::Pen)
+        self.id.is_pen()
     }
     #[inline(always)]
     pub fn is_finger(&self) -> bool {
-        matches!(self.id, BlitzPointerId::Finger(_))
+        self.id.is_finger()
     }
 
     #[inline(always)]
@@ -852,6 +1020,18 @@ pub struct BlitzScrollEvent {
     pub scroll_height: i32,
     pub client_width: i32,
     pub client_height: i32,
+}
+
+/// Element size reported by a resize observer after layout.
+///
+/// Sizes are in CSS pixels along the element's inline (`*_width`) and block
+/// (`*_height`) axes, matching `ResizeObserverSize` (`inlineSize`, `blockSize`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlitzResizeEvent {
+    pub border_box_width: f32,
+    pub border_box_height: f32,
+    pub content_box_width: f32,
+    pub content_box_height: f32,
 }
 
 // struct PointerInputState {
@@ -1181,7 +1361,7 @@ mod tests {
 
     #[test]
     fn pointer_capture_event_metadata_and_discriminants() {
-        let ptr = sample_pointer_event(BlitzPointerId::Mouse);
+        let ptr = sample_pointer_event(BlitzPointerId::MOUSE);
         let got = DomEventData::GotPointerCapture(ptr.clone());
         let lost = DomEventData::LostPointerCapture(ptr.clone());
         let mouse_move = DomEventData::MouseMove(ptr.clone());
@@ -1220,12 +1400,12 @@ mod tests {
 
     #[test]
     fn dom_pointer_id_mapping_is_disjoint() {
-        assert_eq!(BlitzPointerId::Mouse.to_dom_pointer_id(), 1);
-        assert_eq!(BlitzPointerId::Pen.to_dom_pointer_id(), 2);
-        assert_eq!(BlitzPointerId::Finger(0).to_dom_pointer_id(), 3);
-        assert_eq!(BlitzPointerId::Finger(1).to_dom_pointer_id(), 4);
+        assert_eq!(BlitzPointerId::MOUSE.as_i32(), 0);
+        assert_eq!(BlitzPointerId::PEN.as_i32(), 1);
+        assert_eq!(BlitzPointerId::finger(0).as_i32(), 2);
+        assert_eq!(BlitzPointerId::finger(1).as_i32(), 3);
         assert_eq!(
-            BlitzPointerId::Finger(u64::MAX).to_dom_pointer_id(),
+            BlitzPointerId::finger(BlitzPointerId::MAX_INDEX).as_i32(),
             i32::MAX
         );
     }

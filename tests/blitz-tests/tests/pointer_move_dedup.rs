@@ -10,7 +10,7 @@ use keyboard_types::Modifiers;
 
 fn mouse_event(client_x: f32, client_y: f32, page_x: f32, page_y: f32) -> BlitzPointerEvent {
     let mut event = pointer_event(
-        BlitzPointerId::Mouse,
+        BlitzPointerId::MOUSE,
         page_x,
         page_y,
         MouseEventButton::Main,

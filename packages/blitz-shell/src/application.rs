@@ -246,7 +246,7 @@ impl<Rend: WindowRenderer> ApplicationHandler for BlitzApplication<Rend> {
             return;
         }
         if let Some(window) = self.windows.get_mut(&window_id) {
-            window.handle_winit_event(event);
+            window.handle_winit_event(event_loop, event);
         }
         blitz_traits::probe!("blitz-shell::app", "window_event handled, sending Poll");
         self.proxy.send_event(BlitzShellEvent::Poll { window_id });

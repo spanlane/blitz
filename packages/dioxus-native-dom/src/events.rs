@@ -3,17 +3,20 @@ use blitz_dom::{
     ScrollLogicalPosition as BlitzScrollLogicalPosition,
 };
 use blitz_traits::events::{
-    BlitzAnimationEvent, BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzScrollEvent,
-    BlitzTransitionEvent, BlitzWheelDelta, BlitzWheelEvent, BlitzWheelPhase, BlitzWheelSource,
-    MouseEventButton, PointerCaptureError,
+    BlitzAnimationEvent, BlitzDragEvent, BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId,
+    BlitzResizeEvent, BlitzScrollEvent, BlitzTransitionEvent, BlitzWheelDelta, BlitzWheelEvent,
+    BlitzWheelPhase, BlitzWheelSource, MouseEventButton, PointerKind,
 };
+use blitz_traits::net::Bytes;
 use dioxus_html::{
-    AnimationData, BeforeInputData, CancelData, ClipboardData, CompositionData, DragData,
-    FocusData, FormData, FormValue, HasAnimationData, HasFileData, HasFocusData, HasFormData,
-    HasImageData, HasKeyboardData, HasMouseData, HasPointerData, HasScrollData, HasTouchData,
-    HasTouchPointData, HasTransitionData, HasWheelData, HtmlEventConverter, ImageData,
-    KeyboardData, MediaData, MountedData, MountedError, MountedResult, MouseData,
-    PlatformEventData, PointerData, RenderedElementBacking, ResizeData, ScrollBehavior, ScrollData,
+    AnimationData, BeforeInputData, CancelData, ClipboardData, CompositionData, DataTransfer,
+    DragData, FileData, FocusData, FormData, FormValue, HasAnimationData, HasDataTransferData,
+    HasDragData, HasFileData, HasFocusData, HasFormData, HasImageData, HasKeyboardData,
+    HasMouseData, HasPointerData, HasResizeData, HasScrollData, HasTouchData, HasTouchPointData,
+    HasTransitionData, HasWheelData, HtmlEventConverter, ImageData, KeyboardData, MediaData,
+    MountedData, MountedError, MountedResult, MouseData, NativeDataTransfer, NativeFileData,
+    PlatformEventData, PointerData, RenderedElementBacking, ResizeData, ResizeResult,
+    ScrollBehavior, ScrollData,
     ScrollLogicalPosition, ScrollToOptions, SelectionData, ToggleData, TouchData, TouchPoint,
     TransitionData, VisibleData, WheelData,
     geometry::{
@@ -26,12 +29,15 @@ use dioxus_html::{
         InteractionElementOffset, InteractionLocation, ModifiersInteraction, PointerInteraction,
     },
 };
+use dioxus_vdom::CapturedError;
+use futures_util::{Stream, stream};
 use keyboard_types::{Code, Key, Location, Modifiers};
 use std::{
     any::Any,
     cell::{Ref, RefCell, RefMut},
     fmt::Display,
     future::Future,
+    path::PathBuf,
     pin::Pin,
     rc::{Rc, Weak},
 };
@@ -91,8 +97,8 @@ impl HtmlEventConverter for NativeConverter {
         unimplemented!("todo: convert_composition_data in dioxus-native. requires support in blitz")
     }
 
-    fn convert_drag_data(&self, _event: &PlatformEventData) -> DragData {
-        unimplemented!("todo: convert_drag_data in dioxus-native. requires support in blitz")
+    fn convert_drag_data(&self, event: &PlatformEventData) -> DragData {
+        event.downcast::<NativeDragData>().unwrap().clone().into()
     }
 
     fn convert_image_data(&self, event: &PlatformEventData) -> ImageData {
@@ -143,8 +149,8 @@ impl HtmlEventConverter for NativeConverter {
         event.downcast::<NativeWheelData>().unwrap().clone().into()
     }
 
-    fn convert_resize_data(&self, _event: &PlatformEventData) -> ResizeData {
-        unimplemented!("todo: convert_resize_data in dioxus-native. requires support in blitz")
+    fn convert_resize_data(&self, event: &PlatformEventData) -> ResizeData {
+        (*event.downcast::<NativeResizeData>().unwrap()).into()
     }
 
     fn convert_visible_data(&self, _event: &PlatformEventData) -> VisibleData {
@@ -188,24 +194,6 @@ impl NodeHandle {
         Rc::clone(&self.doc)
     }
 
-    pub fn set_pointer_capture(&self, pointer_id: i32) -> Result<(), PointerCaptureError> {
-        self.doc
-            .borrow_mut()
-            .set_pointer_capture(self.node_id, pointer_id)
-    }
-
-    pub fn release_pointer_capture(&self, pointer_id: i32) -> Result<(), PointerCaptureError> {
-        self.doc
-            .borrow_mut()
-            .release_pointer_capture(self.node_id, pointer_id)
-    }
-
-    pub fn has_pointer_capture(&self, pointer_id: i32) -> bool {
-        self.doc
-            .borrow()
-            .has_pointer_capture(self.node_id, pointer_id)
-    }
-
     pub fn doc(&self) -> Ref<'_, BaseDocument> {
         self.doc.borrow()
     }
@@ -242,10 +230,43 @@ impl NodeHandle {
         }
     }
 
+    /// Send the given pointer's events to this node instead of the node under the pointer,
+    /// until the pointer is released or cancelled. Returns `false` if the node is not in
+    /// the document.
+    pub fn set_pointer_capture(&self, pointer_id: BlitzPointerId) -> bool {
+        self.doc_mut().set_pointer_capture(self.node_id, pointer_id)
+    }
+
+    /// Stop capturing the given pointer, returning whether this node had captured it
+    pub fn release_pointer_capture(&self, pointer_id: BlitzPointerId) -> bool {
+        self.doc_mut()
+            .release_pointer_capture(pointer_id, Some(self.node_id))
+    }
+
+    /// Whether this node has captured the given pointer
+    pub fn has_pointer_capture(&self, pointer_id: BlitzPointerId) -> bool {
+        self.doc().has_pointer_capture(self.node_id, pointer_id)
+    }
+
     fn node_not_exist_err<T>(&self) -> Pin<Box<dyn Future<Output = MountedResult<T>>>> {
         let node_id = self.node_id;
         let err = MountedError::OperationFailed(Box::new(NodeNotExistErr(node_id)));
         Box::pin(async move { Err(err) })
+    }
+
+    fn pointer_capture_op(
+        &self,
+        pointer_id: i32,
+        op: impl FnOnce(BlitzPointerId) -> bool,
+    ) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
+        let Some(pointer_id) = BlitzPointerId::from_i32(pointer_id) else {
+            let err = MountedError::OperationFailed(Box::new(InvalidPointerIdErr(pointer_id)));
+            return Box::pin(async move { Err(err) });
+        };
+        if !op(pointer_id) {
+            return self.node_not_exist_err();
+        }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -257,6 +278,15 @@ impl Display for NodeNotExistErr {
     }
 }
 impl std::error::Error for NodeNotExistErr {}
+
+#[derive(Debug)]
+struct InvalidPointerIdErr(i32);
+impl Display for InvalidPointerIdErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not a valid pointer ID", self.0)
+    }
+}
+impl std::error::Error for InvalidPointerIdErr {}
 
 impl RenderedElementBacking for NodeHandle {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -379,6 +409,27 @@ impl RenderedElementBacking for NodeHandle {
                 }
             }
             Ok(())
+        })
+    }
+
+    fn set_pointer_capture(
+        &self,
+        pointer_id: i32,
+    ) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
+        self.pointer_capture_op(pointer_id, |id| NodeHandle::set_pointer_capture(self, id))
+    }
+
+    fn release_pointer_capture(
+        &self,
+        pointer_id: i32,
+    ) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
+        self.pointer_capture_op(pointer_id, |id| {
+            if self.doc().get_node(self.node_id).is_none() {
+                return false;
+            }
+            // Releasing a pointer that this node has not captured does nothing, as on the web
+            NodeHandle::release_pointer_capture(self, id);
+            true
         })
     }
 }
@@ -527,16 +578,20 @@ impl ModifiersInteraction for NativePointerData {
     }
 }
 
+fn blitz_mouse_button_to_dioxus_mouse_button(button: &MouseEventButton) -> Option<MouseButton> {
+    match button {
+        MouseEventButton::None => None,
+        MouseEventButton::Main => Some(MouseButton::Primary),
+        MouseEventButton::Auxiliary => Some(MouseButton::Auxiliary),
+        MouseEventButton::Secondary => Some(MouseButton::Secondary),
+        MouseEventButton::Fourth => Some(MouseButton::Fourth),
+        MouseEventButton::Fifth => Some(MouseButton::Fifth),
+    }
+}
+
 impl PointerInteraction for NativePointerData {
     fn trigger_button(&self) -> Option<MouseButton> {
-        match self.event.button {
-            MouseEventButton::None => None,
-            MouseEventButton::Main => Some(MouseButton::Primary),
-            MouseEventButton::Auxiliary => Some(MouseButton::Auxiliary),
-            MouseEventButton::Secondary => Some(MouseButton::Secondary),
-            MouseEventButton::Fourth => Some(MouseButton::Fourth),
-            MouseEventButton::Fifth => Some(MouseButton::Fifth),
-        }
+        blitz_mouse_button_to_dioxus_mouse_button(&self.event.button)
     }
 
     fn held_buttons(&self) -> MouseButtonSet {
@@ -559,14 +614,14 @@ impl HasPointerData for NativePointerData {
     }
 
     fn pointer_id(&self) -> i32 {
-        self.event.id.to_dom_pointer_id()
+        self.event.id.as_i32()
     }
 
     fn pointer_type(&self) -> String {
-        match self.event.id {
-            BlitzPointerId::Mouse => String::from("mouse"),
-            BlitzPointerId::Pen => String::from("pen"),
-            BlitzPointerId::Finger(_) => String::from("touch"),
+        match self.event.id.kind() {
+            PointerKind::Mouse => String::from("mouse"),
+            PointerKind::Pen => String::from("pen"),
+            PointerKind::Finger => String::from("touch"),
         }
     }
 
@@ -662,7 +717,10 @@ impl InteractionLocation for NativeTouchPointData {
 
 impl HasTouchPointData for NativeTouchPointData {
     fn identifier(&self) -> i32 {
-        self.0.id.to_dom_pointer_id()
+        match self.0.id.kind() {
+            PointerKind::Finger => self.0.id.as_i32(),
+            PointerKind::Mouse | PointerKind::Pen => 0,
+        }
     }
 
     fn force(&self) -> f64 {
@@ -727,6 +785,29 @@ impl HasScrollData for NativeScrollData {
 
     fn client_height(&self) -> i32 {
         self.0.client_height
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NativeResizeData(pub(crate) BlitzResizeEvent);
+
+impl HasResizeData for NativeResizeData {
+    fn as_any(&self) -> &dyn Any {
+        self as &dyn Any
+    }
+
+    fn get_border_box_size(&self) -> ResizeResult<PixelsSize> {
+        Ok(PixelsSize::new(
+            self.0.border_box_width as f64,
+            self.0.border_box_height as f64,
+        ))
+    }
+
+    fn get_content_box_size(&self) -> ResizeResult<PixelsSize> {
+        Ok(PixelsSize::new(
+            self.0.content_box_width as f64,
+            self.0.content_box_height as f64,
+        ))
     }
 }
 
@@ -860,6 +941,184 @@ pub fn synthetic_click_event(node: &Node, modifiers: Modifiers) -> Box<dyn Any> 
         node.synthetic_click_event_data(modifiers),
     ))
 }
+#[derive(Clone)]
+pub struct NativeDragData(pub(crate) BlitzDragEvent);
+
+/// A file being dragged
+#[derive(Clone)]
+struct BlitzNativeFileData(PathBuf);
+
+impl NativeFileData for BlitzNativeFileData {
+    fn name(&self) -> String {
+        self.0
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn size(&self) -> u64 {
+        std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn last_modified(&self) -> u64 {
+        std::fs::metadata(&self.0)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn content_type(&self) -> Option<String> {
+        None
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+
+    fn inner(&self) -> &dyn Any {
+        &self.0
+    }
+
+    fn read_bytes(&self) -> Pin<Box<dyn Future<Output = Result<Bytes, CapturedError>> + 'static>> {
+        let path = self.0.clone();
+        Box::pin(async move {
+            std::fs::read(path)
+                .map(Bytes::from)
+                .map_err(CapturedError::new)
+        })
+    }
+
+    fn read_string(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CapturedError>> + 'static>> {
+        let path = self.0.clone();
+        Box::pin(async move { std::fs::read_to_string(path).map_err(CapturedError::new) })
+    }
+
+    fn byte_stream(
+        &self,
+    ) -> Pin<Box<dyn Stream<Item = Result<Bytes, CapturedError>> + 'static + Send>> {
+        use std::io::Read;
+
+        // The state is the open file, or `None` once the stream has ended
+        let file = std::fs::File::open(&self.0).map_err(CapturedError::new);
+        Box::pin(stream::unfold(Some(file), |file| async move {
+            let mut file = match file? {
+                Ok(file) => file,
+                Err(err) => return Some((Err(err), None)),
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            match file.read(&mut buf) {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok(Bytes::from(buf)), Some(Ok(file))))
+                }
+                Err(err) => Some((Err(CapturedError::new(err)), None)),
+            }
+        }))
+    }
+}
+
+impl NativeDataTransfer for NativeDragData {
+    fn get_data(&self, format: &str) -> Option<String> {
+        self.0.data_transfer().get_data(format)
+    }
+
+    fn set_data(&self, format: &str, data: &str) -> Result<(), String> {
+        self.0.data_transfer_mut().set_data(format, data)
+    }
+
+    fn clear_data(&self, format: Option<&str>) -> Result<(), String> {
+        self.0.data_transfer_mut().clear_data(format)
+    }
+
+    fn effect_allowed(&self) -> String {
+        self.0.data_transfer().effect_allowed_str().to_string()
+    }
+
+    fn set_effect_allowed(&self, effect: &str) {
+        self.0.data_transfer_mut().set_effect_allowed_str(effect);
+    }
+
+    fn drop_effect(&self) -> String {
+        self.0.data_transfer().drop_effect().as_str().to_string()
+    }
+
+    fn set_drop_effect(&self, effect: &str) {
+        self.0.data_transfer_mut().set_drop_effect_str(effect);
+    }
+
+    fn files(&self) -> Vec<FileData> {
+        self.0
+            .data_transfer()
+            .files()
+            .map(|path| FileData::new(BlitzNativeFileData(path.to_path_buf())))
+            .collect()
+    }
+}
+
+impl HasFileData for NativeDragData {
+    fn files(&self) -> Vec<FileData> {
+        NativeDataTransfer::files(self)
+    }
+}
+
+impl HasDataTransferData for NativeDragData {
+    fn data_transfer(&self) -> DataTransfer {
+        DataTransfer::new(self.clone())
+    }
+}
+
+impl HasDragData for NativeDragData {
+    fn as_any(&self) -> &dyn Any {
+        self as &dyn Any
+    }
+}
+
+impl ModifiersInteraction for NativeDragData {
+    fn modifiers(&self) -> Modifiers {
+        self.0.mods
+    }
+}
+
+impl InteractionLocation for NativeDragData {
+    fn client_coordinates(&self) -> ClientPoint {
+        ClientPoint::new(self.0.client_x() as f64, self.0.client_y() as f64)
+    }
+
+    fn screen_coordinates(&self) -> ScreenPoint {
+        ScreenPoint::new(self.0.screen_x() as f64, self.0.screen_y() as f64)
+    }
+
+    fn page_coordinates(&self) -> PagePoint {
+        PagePoint::new(self.0.page_x() as f64, self.0.page_y() as f64)
+    }
+}
+
+impl InteractionElementOffset for NativeDragData {
+    fn element_coordinates(&self) -> ElementPoint {
+        ElementPoint::new(self.0.element_x() as f64, self.0.element_y() as f64)
+    }
+}
+
+impl PointerInteraction for NativeDragData {
+    fn trigger_button(&self) -> Option<MouseButton> {
+        blitz_mouse_button_to_dioxus_mouse_button(&self.0.button)
+    }
+
+    fn held_buttons(&self) -> MouseButtonSet {
+        dioxus_html::input_data::decode_mouse_button_set(self.0.buttons.bits() as u16)
+    }
+}
+
+impl HasMouseData for NativeDragData {
+    fn as_any(&self) -> &dyn Any {
+        self as &dyn Any
+    }
+}
 
 pub fn synthetic_form_event(
     value: impl Into<String>,
@@ -883,7 +1142,7 @@ mod tests {
 
     fn finger_event(id: u64, x: f32, y: f32) -> BlitzPointerEvent {
         BlitzPointerEvent {
-            id: BlitzPointerId::Finger(id),
+            id: BlitzPointerId::finger(id),
             is_primary: id == 0,
             coords: PointerCoords {
                 page_x: x,
@@ -899,6 +1158,21 @@ mod tests {
             details: PointerDetails::default(),
             element: Point::default(),
             active_pointers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn pointer_data_uses_blitz_ids_and_kinds() {
+        let mut event = finger_event(7, 1.0, 2.0);
+        for (id, kind) in [
+            (BlitzPointerId::mouse(), "mouse"),
+            (BlitzPointerId::pen(), "pen"),
+            (event.id, "touch"),
+        ] {
+            event.id = id;
+            let data = NativePointerData::new(event.clone());
+            assert_eq!(data.pointer_id(), id.as_i32());
+            assert_eq!(data.pointer_type(), kind);
         }
     }
 
@@ -934,6 +1208,8 @@ mod tests {
         // ... while `changed_touches` reports only the triggering touch.
         assert_eq!(data.touches_changed().len(), 1);
         let changed = data.touches_changed();
+        let changed_touch = changed[0].downcast::<NativeTouchPointData>().unwrap();
+        assert_eq!(changed_touch.identifier(), f1.id.as_i32());
         let changed_coords = changed[0].client_coordinates();
         assert_eq!((changed_coords.x, changed_coords.y), (30.0, 40.0));
     }
@@ -1024,17 +1300,17 @@ mod tests {
     #[test]
     fn pointer_and_touch_ids_are_disjoint() {
         let mut mouse = finger_event(0, 0.0, 0.0);
-        mouse.id = BlitzPointerId::Mouse;
+        mouse.id = BlitzPointerId::MOUSE;
         let mut pen = finger_event(0, 0.0, 0.0);
-        pen.id = BlitzPointerId::Pen;
+        pen.id = BlitzPointerId::PEN;
         let f0 = finger_event(0, 0.0, 0.0);
         let f1 = finger_event(1, 0.0, 0.0);
 
-        assert_eq!(NativePointerData::new(mouse).pointer_id(), 1);
-        assert_eq!(NativePointerData::new(pen).pointer_id(), 2);
-        assert_eq!(NativePointerData::new(f0.clone()).pointer_id(), 3);
-        assert_eq!(NativePointerData::new(f1.clone()).pointer_id(), 4);
-        assert_eq!(NativeTouchPointData(f0).identifier(), 3);
-        assert_eq!(NativeTouchPointData(f1).identifier(), 4);
+        assert_eq!(NativePointerData::new(mouse).pointer_id(), 0);
+        assert_eq!(NativePointerData::new(pen).pointer_id(), 1);
+        assert_eq!(NativePointerData::new(f0.clone()).pointer_id(), 2);
+        assert_eq!(NativePointerData::new(f1.clone()).pointer_id(), 3);
+        assert_eq!(NativeTouchPointData(f0).identifier(), 2);
+        assert_eq!(NativeTouchPointData(f1).identifier(), 3);
     }
 }
