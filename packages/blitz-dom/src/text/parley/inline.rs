@@ -41,6 +41,9 @@ pub struct TextLayout {
     /// say); when the final layout then comes from Taffy's cache, nothing would break them back,
     /// and the text would be painted as measured. See `compute_inline_layout_inner`.
     pub performed: Option<PerformedLines>,
+    /// Lines truncated by `text-overflow`, computed after layout
+    /// (`layout::text_overflow`), consumed by the painter.
+    pub overflow: Option<Box<crate::text_overflow::TextOverflowLayout<TextBrush>>>,
 }
 
 /// See [`TextLayout::performed`].

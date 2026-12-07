@@ -1,6 +1,7 @@
 use anyrender::filters::{Filter, FilterEffect};
 use anyrender::{AntiAliasing, PaintScene};
 use blitz_dom::CopyStyleGetters;
+use blitz_dom::text_overflow::Cut;
 use blitz_dom::{BaseDocument, NodeId, node::TextBrush, util::ToColorColor};
 use kurbo::{Affine, BezPath, Cap, Circle, Rect, Stroke, Vec2};
 use parley::Line;
@@ -698,6 +699,7 @@ pub(crate) fn draw_line_text_shadows(
     transform: Affine,
     options: TextPaintOptions,
     inline_root_id: NodeId,
+    cut: Option<Cut>,
 ) {
     let line_metrics = line.metrics();
     let line_baseline = line_metrics.baseline;
@@ -775,6 +777,7 @@ pub(crate) fn draw_line_text_shadows(
                     shadow.color,
                     shadow_transform,
                     options.pixel_snap,
+                    cut,
                 );
             }
             if has_decorations {

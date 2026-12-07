@@ -31,6 +31,7 @@ pub(crate) mod list;
 pub(crate) mod paint_tree;
 pub(crate) mod replaced;
 pub(crate) mod table;
+pub mod text_overflow;
 #[cfg(feature = "writing-mode")]
 pub(crate) mod writing_mode;
 

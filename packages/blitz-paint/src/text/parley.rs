@@ -1,5 +1,6 @@
 use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
 use blitz_dom::CopyStyleGetters;
+use blitz_dom::text_overflow::{Cut, Marker, TextOverflowLayout};
 use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
 use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
@@ -137,6 +138,70 @@ pub(crate) fn default_glyph_pixel_snap() -> GlyphPixelSnap {
     }
 }
 
+/// An inline root's `text-overflow` record and the `(line index, cut)` of each
+/// line it truncates at the current scroll position, in line order.
+pub(crate) type TextOverflowCuts<'a> = (&'a TextOverflowLayout<TextBrush>, &'a [(usize, Cut)]);
+
+/// Draw the `text-overflow` marker of a truncated line at its cut. The marker
+/// is the block's: its own font(s), size, synthesis and colour, on the line's
+/// baseline.
+pub(crate) fn draw_text_overflow_marker(
+    scene: &mut impl PaintScene,
+    doc: &BaseDocument,
+    transform: Affine,
+    options: TextPaintOptions,
+    marker: &Marker<TextBrush>,
+    cut: Cut,
+    baseline: f32,
+) {
+    let color = options.brush_override.unwrap_or_else(|| {
+        doc.get_node(marker.brush.id)
+            .and_then(|node| node.primary_styles())
+            .map(|styles| {
+                let itext = styles.get_inherited_text();
+                itext
+                    ._webkit_text_fill_color
+                    .resolve_to_absolute(&itext.color)
+                    .as_srgb_color()
+            })
+            .unwrap_or(Color::BLACK)
+    });
+    if color.components[3] <= 0.0 {
+        return;
+    }
+    for run in &marker.runs {
+        if run.font_size <= 0.0 {
+            continue;
+        }
+        let glyph_xform = run
+            .skew
+            .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
+        let embolden = if FONT_EMBOLDEN_ENABLED {
+            font_embolden(run.font_size as f64, color, transform)
+        } else {
+            kurbo::Vec2::default()
+        };
+        scene.draw_glyphs(
+            &run.font,
+            run.font_size,
+            options.pixel_snap,
+            &run.normalized_coords,
+            embolden,
+            Fill::NonZero,
+            &anyrender::Paint::from(color),
+            1.0, // alpha
+            transform,
+            glyph_xform,
+            run.glyphs.iter().map(|(id, x)| anyrender::Glyph {
+                id: *id as _,
+                x: cut.marker_x + x,
+                y: baseline,
+            }),
+            AntiAliasing::Enabled,
+        );
+    }
+}
+
 pub fn stroke_text<'a>(
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
@@ -145,6 +210,29 @@ pub fn stroke_text<'a>(
     options: impl Into<TextPaintOptions>,
     inline_root_id: NodeId,
     context: &mut DrawTextContext,
+) {
+    stroke_text_with_overflow(
+        scene,
+        lines,
+        doc,
+        transform,
+        options,
+        inline_root_id,
+        context,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stroke_text_with_overflow<'a>(
+    scene: &mut impl PaintScene,
+    lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    doc: &BaseDocument,
+    transform: Affine,
+    options: impl Into<TextPaintOptions>,
+    inline_root_id: NodeId,
+    context: &mut DrawTextContext,
+    text_overflow: Option<TextOverflowCuts<'_>>,
 ) {
     let options: TextPaintOptions = options.into();
     let TextPaintOptions {
@@ -199,7 +287,15 @@ pub fn stroke_text<'a>(
     // ancestor chain on every run, we cache each node's resolved values here and,
     // for each run, only resolve styles for the nodes newly descended into (popping
     // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
-    for line in lines {
+    let mut remaining_cuts = text_overflow
+        .map_or(&[][..], |(_, cuts)| cuts)
+        .iter()
+        .peekable();
+    for (line_index, line) in lines.enumerate() {
+        // `text-overflow`: where this line is cut, if it is truncated.
+        let cut = remaining_cuts
+            .next_if(|(index, _)| *index == line_index)
+            .map(|(_, cut)| *cut);
         // Decorations accumulated for this line, keyed by decorating box, so each box is
         // painted once (spanning all its runs) using its own font — matching Firefox, which
         // draws one decoration per box rather than one stepped segment per differently-sized
@@ -283,8 +379,16 @@ pub fn stroke_text<'a>(
                 css_font_size,
             };
             let run_node_id = style.brush.id;
-            let run_x0 = glyph_run.offset() as f64;
-            let run_x1 = run_x0 + glyph_run.advance() as f64;
+            let mut run_x0 = glyph_run.offset() as f64;
+            let mut run_x1 = run_x0 + glyph_run.advance() as f64;
+            // On a truncated line, decorations stop at the cut (the marker
+            // itself is undecorated, as in Chrome).
+            if let Some(cut) = cut {
+                let Some((x0, x1)) = cut.clamp(run_x0 as f32, run_x1 as f32) else {
+                    continue;
+                };
+                (run_x0, run_x1) = (x0 as f64, x1 as f64);
+            }
 
             for entry in stack.iter() {
                 if entry.decoration.is_none() {
@@ -344,6 +448,7 @@ pub fn stroke_text<'a>(
                 transform,
                 options,
                 inline_root_id,
+                cut,
             );
         }
 
@@ -355,6 +460,7 @@ pub fn stroke_text<'a>(
                 record.fill_color,
                 transform,
                 pixel_snap,
+                cut,
                 custom_bitmap_glyph_cache.as_mut(),
                 vector_glyphs_scratch,
             );
@@ -383,6 +489,18 @@ pub fn stroke_text<'a>(
                 None,
             );
         }
+
+        if let (Some(cut), Some((overflow, _))) = (cut, text_overflow) {
+            draw_text_overflow_marker(
+                scene,
+                doc,
+                transform,
+                options,
+                &overflow.marker,
+                cut,
+                line.metrics().baseline,
+            );
+        }
     }
 }
 
@@ -398,12 +516,14 @@ pub(crate) fn glyph_runs<'a, 'b>(
 
 /// Draw a glyph run's glyphs in a single colour, dispatching bitmap-table glyphs (e.g. `sbix`)
 /// to cached image draws while preserving exact glyph order.
+#[allow(clippy::too_many_arguments)]
 fn draw_glyph_run_hybrid(
     scene: &mut impl PaintScene,
     glyph_run: &GlyphRun<'_, TextBrush>,
     color: Color,
     transform: Affine,
     pixel_snap: GlyphPixelSnap,
+    cut: Option<Cut>,
     custom_bitmap_glyph_cache: Option<&mut BitmapGlyphCache>,
     vector_glyphs_scratch: &mut Vec<anyrender::Glyph>,
 ) {
@@ -431,7 +551,7 @@ fn draw_glyph_run_hybrid(
         .unwrap_or(false);
 
     if !has_raster_tables {
-        draw_glyph_run(scene, glyph_run, color, transform, pixel_snap);
+        draw_glyph_run(scene, glyph_run, color, transform, pixel_snap, cut);
         return;
     }
 
@@ -452,7 +572,13 @@ fn draw_glyph_run_hybrid(
     vector_glyphs_scratch.clear();
     let mut custom_cache = custom_bitmap_glyph_cache;
 
+    let mut pen = glyph_run.offset();
     for glyph in glyph_run.positioned_glyphs() {
+        let start = pen;
+        pen += glyph.advance;
+        if cut.is_some_and(|cut| cut.hides(start, pen)) {
+            continue;
+        }
         let glyph_id = glyph.id as u16;
         let raster_glyph = extract_raster_glyph(font_blob, face_index, glyph_id, target_ppem);
         if let Some(raster_glyph) = raster_glyph {
@@ -531,6 +657,7 @@ pub(crate) fn draw_glyph_run(
     color: Color,
     transform: Affine,
     pixel_snap: GlyphPixelSnap,
+    cut: Option<Cut>,
 ) {
     let run = glyph_run.run();
     let font_size = run.font_size();
@@ -551,6 +678,10 @@ pub(crate) fn draw_glyph_run(
     };
 
     let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
+    // Truncated line: keep the glyphs on the kept side of the cut. This compares
+    // the pen position rather than `glyph.x` so that a glyph's own offset (e.g. a
+    // combining mark) cannot move it across the cut independently of its cluster.
+    let mut pen = glyph_run.offset();
     scene.draw_glyphs(
         run.font(),
         font_size,
@@ -562,10 +693,17 @@ pub(crate) fn draw_glyph_run(
         1.0,
         transform,
         glyph_xform,
-        glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
-            id: glyph.id as _,
-            x: glyph.x,
-            y: glyph.y,
+        glyph_run.positioned_glyphs().filter_map(move |glyph| {
+            let start = pen;
+            pen += glyph.advance;
+            if cut.is_some_and(|cut| cut.hides(start, pen)) {
+                return None;
+            }
+            Some(anyrender::Glyph {
+                id: glyph.id as _,
+                x: glyph.x,
+                y: glyph.y,
+            })
         }),
         AntiAliasing::Enabled,
     );
@@ -750,6 +888,7 @@ mod tests {
                     Color::BLACK,
                     Affine::IDENTITY,
                     default_glyph_pixel_snap(),
+                    None,
                 );
             }
         }
@@ -762,5 +901,200 @@ mod tests {
             "synthetic italic horizontal shear coeff must be negative in Y-down coordinates to lean right: got {}",
             coeffs[2]
         );
+    }
+
+    struct GlyphSnapCall {
+        glyph_count: usize,
+        baseline_snap: GlyphBaselineSnap,
+    }
+
+    struct GlyphSnapRecorder(Vec<GlyphSnapCall>);
+    impl anyrender::RenderContext for GlyphSnapRecorder {}
+    impl anyrender::PaintScene for GlyphSnapRecorder {
+        fn reset(&mut self) {
+            self.0.clear();
+        }
+        fn push_layer(
+            &mut self,
+            _: peniko::Fill,
+            _: impl Into<peniko::BlendMode>,
+            _: f32,
+            _: Affine,
+            _: &impl kurbo::Shape,
+            _: Option<std::sync::Arc<anyrender::Filter>>,
+            _: Option<std::sync::Arc<anyrender::Filter>>,
+        ) {
+        }
+        fn push_clip_layer(&mut self, _: peniko::Fill, _: Affine, _: &impl kurbo::Shape) {}
+        fn push_mask_layer(
+            &mut self,
+            _: peniko::Fill,
+            _: anyrender::MaskMode,
+            _: Affine,
+            _: &impl kurbo::Shape,
+        ) {
+        }
+        fn pop_layer(&mut self) {}
+        fn stroke<'a>(
+            &mut self,
+            _: &kurbo::Stroke,
+            _: Affine,
+            _: impl Into<anyrender::PaintRef<'a>>,
+            _: Option<Affine>,
+            _: &impl kurbo::Shape,
+            _: AntiAliasing,
+        ) {
+        }
+        fn fill<'a>(
+            &mut self,
+            _: peniko::Fill,
+            _: Affine,
+            _: impl Into<anyrender::PaintRef<'a>>,
+            _: Option<Affine>,
+            _: &impl kurbo::Shape,
+            _: AntiAliasing,
+        ) {
+        }
+        fn draw_glyphs<'a, 's: 'a>(
+            &'s mut self,
+            _: &'a peniko::FontData,
+            _: f32,
+            _: bool,
+            _: &'a [anyrender::NormalizedCoord],
+            _: kurbo::Vec2,
+            _: impl Into<peniko::StyleRef<'a>>,
+            _: impl Into<anyrender::PaintRef<'a>>,
+            _: f32,
+            _: Affine,
+            _: Option<Affine>,
+            glyphs: impl Iterator<Item = anyrender::Glyph> + Clone,
+            _: AntiAliasing,
+        ) {
+            self.0.push(GlyphSnapCall {
+                glyph_count: glyphs.count(),
+                baseline_snap: GlyphBaselineSnap::Enabled,
+            });
+        }
+        fn draw_glyphs_with_baseline_snap<'a, 's: 'a>(
+            &'s mut self,
+            _: &'a peniko::FontData,
+            _: f32,
+            _: bool,
+            _: &'a [anyrender::NormalizedCoord],
+            _: kurbo::Vec2,
+            _: impl Into<peniko::StyleRef<'a>>,
+            _: impl Into<anyrender::PaintRef<'a>>,
+            _: f32,
+            _: Affine,
+            _: Option<Affine>,
+            glyphs: impl Iterator<Item = anyrender::Glyph> + Clone,
+            _: AntiAliasing,
+            baseline_snap: GlyphBaselineSnap,
+        ) {
+            self.0.push(GlyphSnapCall {
+                glyph_count: glyphs.count(),
+                baseline_snap,
+            });
+        }
+        fn draw_box_shadow(
+            &mut self,
+            _: Affine,
+            _: &anyrender::NonUniformRoundedRect,
+            _: kurbo::Vec2,
+            _: f64,
+            _: f64,
+            _: peniko::Color,
+            _: anyrender::BoxShadowKind,
+        ) {
+        }
+    }
+
+    #[test]
+    fn text_overflow_marker_paints_and_preserves_baseline_snap() {
+        let font_data = include_bytes!("../../blitz-dom/assets/moz-bullet-font.otf");
+        let html = r#"<!doctype html>
+            <html><body style="margin:0;">
+                <div id="t" style="width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px;">
+                    &#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;
+                </div>
+            </body></html>"#;
+        let mut doc = blitz_html::HtmlDocument::from_html(
+            html,
+            blitz_dom::DocumentConfig {
+                font_ctx: Some(blitz_dom::build_single_font_ctx(font_data)),
+                viewport: Some(blitz_traits::shell::Viewport::new(
+                    400,
+                    200,
+                    1.0,
+                    blitz_traits::shell::ColorScheme::Light,
+                )),
+                ..Default::default()
+            },
+        );
+        doc.resolve(0.0);
+
+        let div_id = doc.query_selector("#t").unwrap().unwrap();
+        let text_layout = doc
+            .get_node(div_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        let overflow = text_layout
+            .overflow
+            .as_deref()
+            .expect("narrow .truncate element must have TextOverflowLayout");
+        let line0 = text_layout.layout.get(0).unwrap();
+        let total_glyphs: usize = glyph_runs(&line0)
+            .map(|r| r.positioned_glyphs().count())
+            .sum();
+        let cut = blitz_dom::text_overflow::resolve(
+            overflow,
+            &text_layout.layout,
+            &overflow.lines[0],
+            &line0,
+            0.0,
+        )
+        .expect("cut must resolve");
+        let cuts = [(0usize, cut)];
+
+        for snap in [GlyphBaselineSnap::Enabled, GlyphBaselineSnap::Disabled] {
+            let mut recorder = GlyphSnapRecorder(Vec::new());
+            let mut ctx = DrawTextContext::default();
+            stroke_text_with_overflow(
+                &mut recorder,
+                text_layout.layout.lines(),
+                &doc,
+                Affine::IDENTITY,
+                TextPaintOptions {
+                    scale: 1.0,
+                    brush_override: None,
+                    baseline_snap: snap,
+                },
+                div_id,
+                &mut ctx,
+                Some((overflow, &cuts)),
+            );
+            assert!(
+                recorder.0.len() >= 2,
+                "expected truncated text run(s) plus ellipsis marker run"
+            );
+            let marker_call = recorder.0.last().unwrap();
+            assert!(marker_call.glyph_count >= 1, "marker must emit glyph(s)");
+            assert_eq!(
+                marker_call.baseline_snap, snap,
+                "ellipsis marker must preserve GlyphBaselineSnap"
+            );
+            let kept_text_glyphs: usize = recorder.0[..recorder.0.len() - 1]
+                .iter()
+                .map(|c| c.glyph_count)
+                .sum();
+            assert!(
+                kept_text_glyphs < total_glyphs,
+                "truncated text must drop overflowing glyphs ({kept_text_glyphs} < {total_glyphs})"
+            );
+        }
     }
 }

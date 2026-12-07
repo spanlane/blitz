@@ -1,6 +1,7 @@
 use blitz_traits::node_id::NodeId;
 use parley::{AlignmentOptions, BreakReason, IndentOptions};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::values::specified::text::TextOverflowSide;
 use style::values::{
     computed::{BaselineSource, CSSPixelLength, Contain},
     generics::text::GenericTextIndent,
@@ -21,9 +22,11 @@ use taffy::{BlockItemStyle as _, Clear, ContentSlot, Float, FloatInsets};
 
 use stylo_taffy::StyleFlags;
 
+use crate::BaseDocument;
 use crate::layout::LayoutPassState;
 use crate::layout::resolve_calc_value;
-use crate::node::InlineLayoutBoxKind;
+use crate::layout::text_overflow::{self, Marker, TextOverflowLayout};
+use crate::node::{InlineLayoutBoxKind, TextBrush};
 use crate::text::parley::stylo_to_parley;
 
 /// Subtract a child's margins from the definite axes of the available space it is laid out in.
@@ -824,6 +827,13 @@ impl LayoutPassState<'_> {
         // These are laid out by the out-of-flow positioning pass (`compute_oof_layout`).
         let mut oof_candidates = OofCandidates::new();
 
+        // Whether any line may have been laid out next to a float, and so be
+        // shorter than the container.
+        #[cfg(not(feature = "floats"))]
+        let had_floats = false;
+        #[cfg(feature = "floats")]
+        let mut had_floats = false;
+
         // The bottoms of the last two line boxes (indexed by line index % 2), including any
         // space skipped to move them down past floats. Only the last counted line is read, which
         // is at most one line before the last.
@@ -841,6 +851,7 @@ impl LayoutPassState<'_> {
             let mut breaker = inline_layout.layout.break_lines();
             let mut line_slot = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None);
             let mut has_active_floats = line_slot.segment_id.is_some();
+            had_floats |= has_active_floats;
             let mut pending_floats: Vec<PendingFloat> = Vec::new();
             let state = breaker.state_mut();
             state.set_layout_max_advance(max_advance);
@@ -868,6 +879,7 @@ impl LayoutPassState<'_> {
                             pending_floats.clear();
                             line_slot = retry_slot;
                             has_active_floats = line_slot.segment_id.is_some();
+                            had_floats |= has_active_floats;
                             breaker.revert_to(saved_state);
                             set_line_slot(breaker.state_mut(), &line_slot, scale, slack);
                             line_start_state = has_active_floats.then(|| breaker.state().clone());
@@ -890,6 +902,7 @@ impl LayoutPassState<'_> {
                                 );
                             }
                             has_active_floats = true;
+                            had_floats = true;
                         }
 
                         if has_active_floats {
@@ -897,6 +910,7 @@ impl LayoutPassState<'_> {
                             line_slot =
                                 block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
                             has_active_floats = line_slot.segment_id.is_some();
+                            had_floats |= has_active_floats;
                             set_line_slot(state, &line_slot, scale, slack);
                         } else {
                             state.set_line_x(0.0);
@@ -967,6 +981,7 @@ impl LayoutPassState<'_> {
                             line_slot =
                                 block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
                             has_active_floats = line_slot.segment_id.is_some();
+                            had_floats = true;
                             set_line_slot(state, &line_slot, scale, slack);
 
                             // The float can't be unplaced, so the line can no longer be retried
@@ -1316,6 +1331,17 @@ impl LayoutPassState<'_> {
             .map(line_baseline);
 
         if inputs.run_mode == RunMode::PerformLayout {
+            // `text-overflow`: lines are final now, so find the ones to truncate and
+            // shape their marker (layout units: `width` is already scaled). Read from
+            // style here rather than at construction so that a style-only change
+            // (which relayouts without reconstructing) is honoured.
+            inline_layout.overflow = self.compute_text_overflow(
+                node_id,
+                &inline_layout.layout,
+                width,
+                scale,
+                had_floats,
+            );
             inline_layout.span_cb_flags = span_cb_flags;
             inline_layout.performed = Some(crate::node::PerformedLines {
                 max_advance,
@@ -1411,6 +1437,105 @@ impl LayoutPassState<'_> {
 #[inline(always)]
 fn f32_max(a: f32, b: f32) -> f32 {
     a.max(b)
+}
+
+impl BaseDocument {
+    /// Shape an overflow/ellipsis marker once using the owning block's style
+    /// (css-overflow §5.2), returning `None` if no glyph runs were produced.
+    pub(crate) fn shape_overflow_marker(
+        &mut self,
+        owner_id: NodeId,
+        styles: &style::properties::ComputedValues,
+        marker_text: &str,
+        scale: f32,
+    ) -> Option<Marker<TextBrush>> {
+        let parley_style = stylo_to_parley::style(owner_id, styles);
+        let mut marker_layout: parley::Layout<TextBrush> = parley::Layout::new();
+        {
+            let mut font_ctx = self.font_ctx.lock().unwrap();
+            let mut builder =
+                self.layout_ctx
+                    .tree_builder(&mut font_ctx, scale, true, &parley_style);
+            builder.push_text(marker_text);
+            builder.build_into(&mut marker_layout);
+        }
+        marker_layout.break_all_lines(None);
+        Marker::from_layout(&marker_layout, parley_style.brush)
+    }
+
+    /// The `text-overflow` record for an inline root whose lines were broken at
+    /// `width` (layout units), or `None` if no line needs a marker.
+    fn compute_text_overflow(
+        &mut self,
+        node_id: NodeId,
+        layout: &parley::Layout<TextBrush>,
+        width: f32,
+        scale: f32,
+        had_floats: bool,
+    ) -> Option<Box<TextOverflowLayout<TextBrush>>> {
+        // The property belongs to the block container. For the anonymous block
+        // that wraps inline content next to block siblings that is the parent;
+        // the anonymous wrappers around flex/grid items do not qualify.
+        let node = &self.nodes[node_id];
+        let owner_id = if node.is_anonymous() {
+            node.parent?
+        } else {
+            node_id
+        };
+        let styles: style::servo_arc::Arc<style::properties::ComputedValues> =
+            (*self.nodes[owner_id].primary_styles()?).clone();
+        if owner_id != node_id
+            && !matches!(
+                styles.clone_display().inside(),
+                DisplayInside::Flow | DisplayInside::FlowRoot
+            )
+        {
+            return None;
+        }
+
+        // Only boxes that clip their inline overflow get a marker.
+        if styles.get_box().overflow_x == style::values::computed::Overflow::Visible {
+            return None;
+        }
+
+        // Only the inline-end marker is implemented. Stylo stores a single
+        // value as `(clip, value)` with logical sides, and two values as
+        // physical `(left, right)`.
+        let is_rtl = layout.is_rtl();
+        let text_overflow = &styles.get_text().text_overflow;
+        let end_side = if is_rtl && !text_overflow.sides_are_logical {
+            &text_overflow.first
+        } else {
+            &text_overflow.second
+        };
+        let marker_text = match end_side {
+            TextOverflowSide::Clip => return None,
+            TextOverflowSide::Ellipsis => "\u{2026}",
+            TextOverflowSide::String(s) => s.as_ref(),
+        };
+
+        // Without floats every line box is as wide as the container, so if
+        // the widest line fits, they all do.
+        if !had_floats && layout.width() <= width + text_overflow::OVERFLOW_SLACK {
+            return None;
+        }
+
+        let lines = text_overflow::overflowing_lines(layout, width);
+        if lines.is_empty() {
+            return None;
+        }
+
+        // The marker is styled by the block (css-overflow §5.2): shape it with
+        // the block's parley style, which also gives font fallback.
+        let marker = self.shape_overflow_marker(owner_id, &styles, marker_text, scale)?;
+
+        Some(Box::new(TextOverflowLayout {
+            max_width: width,
+            is_rtl,
+            marker,
+            lines,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -1664,6 +1789,111 @@ mod tests {
             button_inline_lines(&doc, button_id),
             1,
             "button text should stay on one line during transition relayout"
+        );
+    }
+
+    #[test]
+    fn text_overflow_ellipsis_truncates_narrow_and_skips_fitting() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let (narrow_id, wide_id, visible_id) = {
+            let mut m = doc.mutate();
+            let html = m.create_element(qual_name!("html", html), vec![]);
+            let body = m.create_element(qual_name!("body", html), vec![style_attr("margin: 0;")]);
+            let narrow = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px;",
+                )],
+            );
+            let narrow_text = m.create_text_node("Everything you need to build modern web apps");
+            m.append_children(narrow, &[narrow_text]);
+
+            let wide = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 600px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px;",
+                )],
+            );
+            let wide_text = m.create_text_node("Short label");
+            m.append_children(wide, &[wide_text]);
+
+            let visible = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 80px; overflow: visible; text-overflow: ellipsis; white-space: nowrap; font-size: 16px;",
+                )],
+            );
+            let visible_text = m.create_text_node("Everything you need to build modern web apps");
+            m.append_children(visible, &[visible_text]);
+
+            m.append_children(body, &[narrow, wide, visible]);
+            m.append_children(html, &[body]);
+            m.append_children(root_id, &[html]);
+            (narrow, wide, visible)
+        };
+
+        doc.resolve(0.0);
+
+        let narrow_layout = doc
+            .get_node(narrow_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        let overflow = narrow_layout
+            .overflow
+            .as_deref()
+            .expect("narrow .truncate container must produce TextOverflowLayout");
+        assert_eq!(overflow.lines.len(), 1);
+        assert_eq!(overflow.lines[0].line_index, 0);
+        assert!(overflow.marker.advance > 0.0);
+        let line0 = narrow_layout.layout.get(0).unwrap();
+        let cut = crate::text_overflow::resolve(
+            overflow,
+            &narrow_layout.layout,
+            &overflow.lines[0],
+            &line0,
+            0.0,
+        )
+        .expect("narrow .truncate line must resolve a Cut");
+        assert!(cut.cut_x > 0.0);
+        assert!(
+            cut.marker_x + overflow.marker.advance <= overflow.max_width + 0.5,
+            "marker right edge ({}) must fit inside max_width ({})",
+            cut.marker_x + overflow.marker.advance,
+            overflow.max_width
+        );
+
+        let wide_layout = doc
+            .get_node(wide_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        assert!(
+            wide_layout.overflow.is_none(),
+            "fitting .truncate text must not trigger text-overflow"
+        );
+
+        let visible_layout = doc
+            .get_node(visible_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        assert!(
+            visible_layout.overflow.is_none(),
+            "overflow: visible must not trigger text-overflow"
         );
     }
 }
