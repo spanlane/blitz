@@ -4,6 +4,8 @@ use blitz_traits::{
 };
 use keyboard_types::{Key, Modifiers, NamedKey};
 use parley::{FontContext, LayoutContext};
+use style::properties::ComputedValues;
+use style::servo_arc::Arc as ServoArc;
 
 use crate::text::parley::TextBrush;
 use crate::util::{ACTION_MOD, action_key};
@@ -16,10 +18,21 @@ pub enum GeneratedTextInputEvent {
     Submit,
 }
 
+/// What an empty text input shows in place of its text: its `placeholder`, laid out in the style
+/// of its `::placeholder`.
+pub struct TextInputPlaceholder {
+    /// The placeholder's text, laid out as the input lays its own out.
+    pub editor: Box<parley::PlainEditor<TextBrush>>,
+    /// The style of the input's `::placeholder`, which paint draws the text in.
+    pub style: ServoArc<ComputedValues>,
+}
+
 pub struct TextInputData {
     /// A parley TextEditor instance
     pub editor: Box<parley::PlainEditor<TextBrush>>,
     wrap_width: Option<f32>,
+    /// What the input shows while it holds no text, when it has a `placeholder`.
+    pub placeholder: Option<TextInputPlaceholder>,
     /// Whether the input is a singleline or multiline input
     pub is_multiline: bool,
     /// The scroll offset of the text content within the input, in CSS (unscaled) pixels.
@@ -48,6 +61,7 @@ impl TextInputData {
         Self {
             editor,
             wrap_width: None,
+            placeholder: None,
             is_multiline,
             scroll_offset: 0.0,
             content_box_subpixel_offset: taffy::Point::ZERO,
@@ -76,13 +90,22 @@ impl TextInputData {
         if let Some(width) = self.wrap_width {
             self.editor.set_width(Some(width * scale));
         }
+        if let Some(placeholder) = &mut self.placeholder {
+            placeholder.editor.set_scale(scale);
+            if let Some(width) = self.wrap_width {
+                placeholder.editor.set_width(Some(width * scale));
+            }
+        }
     }
 
     /// Sets the editor's wrap width in CSS pixels.
     pub(crate) fn set_wrap_width(&mut self, width: Option<f32>) {
         self.wrap_width = width;
-        self.editor
-            .set_width(width.map(|width| width * self.editor.get_scale()));
+        let scaled = width.map(|width| width * self.editor.get_scale());
+        self.editor.set_width(scaled);
+        if let Some(placeholder) = &mut self.placeholder {
+            placeholder.editor.set_width(scaled);
+        }
     }
 
     /// Returns the CSS-pixel offset that centers a single line in the content box.

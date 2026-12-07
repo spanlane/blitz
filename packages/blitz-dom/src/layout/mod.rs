@@ -359,11 +359,14 @@ impl LayoutPassState<'_> {
                             .downcast_element_mut()
                             .and_then(|el| el.text_input_data_mut())
                         {
+                            let font_ctx = &mut doc.font_ctx.lock().unwrap();
                             input.set_wrap_width(Some(content_width));
-                            input.editor.refresh_layout(
-                                &mut doc.font_ctx.lock().unwrap(),
-                                &mut doc.layout_ctx,
-                            );
+                            input.editor.refresh_layout(font_ctx, &mut doc.layout_ctx);
+                            if let Some(placeholder) = &mut input.placeholder {
+                                placeholder
+                                    .editor
+                                    .refresh_layout(font_ctx, &mut doc.layout_ctx);
+                            }
                         }
                     }
                     return output;
