@@ -116,6 +116,7 @@ impl DrawTextContext {
 pub struct TextPaintOptions {
     pub scale: f64,
     pub brush_override: Option<Color>,
+    pub pixel_snap: GlyphPixelSnap,
 }
 
 impl From<f64> for TextPaintOptions {
@@ -123,7 +124,16 @@ impl From<f64> for TextPaintOptions {
         Self {
             scale,
             brush_override: None,
+            pixel_snap: default_glyph_pixel_snap(),
         }
+    }
+}
+
+pub(crate) fn default_glyph_pixel_snap() -> GlyphPixelSnap {
+    if FONT_EMBOLDEN_ENABLED {
+        GlyphPixelSnap::Baseline
+    } else {
+        GlyphPixelSnap::Hinted
     }
 }
 
@@ -140,6 +150,7 @@ pub fn stroke_text<'a>(
     let TextPaintOptions {
         scale,
         brush_override,
+        pixel_snap,
     } = options;
     let DrawTextContext {
         stack,
@@ -343,6 +354,7 @@ pub fn stroke_text<'a>(
                 &glyph_run,
                 record.fill_color,
                 transform,
+                pixel_snap,
                 custom_bitmap_glyph_cache.as_mut(),
                 vector_glyphs_scratch,
             );
@@ -391,6 +403,7 @@ fn draw_glyph_run_hybrid(
     glyph_run: &GlyphRun<'_, TextBrush>,
     color: Color,
     transform: Affine,
+    pixel_snap: GlyphPixelSnap,
     custom_bitmap_glyph_cache: Option<&mut BitmapGlyphCache>,
     vector_glyphs_scratch: &mut Vec<anyrender::Glyph>,
 ) {
@@ -418,7 +431,7 @@ fn draw_glyph_run_hybrid(
         .unwrap_or(false);
 
     if !has_raster_tables {
-        draw_glyph_run(scene, glyph_run, color, transform);
+        draw_glyph_run(scene, glyph_run, color, transform, pixel_snap);
         return;
     }
 
@@ -448,11 +461,7 @@ fn draw_glyph_run_hybrid(
                 scene.draw_glyphs(
                     font,
                     font_size,
-                    if FONT_EMBOLDEN_ENABLED {
-                GlyphPixelSnap::Baseline
-            } else {
-                GlyphPixelSnap::Hinted
-            },
+                    pixel_snap,
                     normalized_coords,
                     embolden,
                     Fill::NonZero,
@@ -500,11 +509,7 @@ fn draw_glyph_run_hybrid(
         scene.draw_glyphs(
             font,
             font_size,
-            if FONT_EMBOLDEN_ENABLED {
-                GlyphPixelSnap::Baseline
-            } else {
-                GlyphPixelSnap::Hinted
-            },
+            pixel_snap,
             normalized_coords,
             embolden,
             Fill::NonZero,
@@ -525,6 +530,7 @@ pub(crate) fn draw_glyph_run(
     glyph_run: &GlyphRun<'_, TextBrush>,
     color: Color,
     transform: Affine,
+    pixel_snap: GlyphPixelSnap,
 ) {
     let run = glyph_run.run();
     let font_size = run.font_size();
@@ -548,11 +554,7 @@ pub(crate) fn draw_glyph_run(
     scene.draw_glyphs(
         run.font(),
         font_size,
-        if FONT_EMBOLDEN_ENABLED {
-            GlyphPixelSnap::Baseline
-        } else {
-            GlyphPixelSnap::Hinted
-        },
+        pixel_snap,
         normalized_coords,
         embolden,
         Fill::NonZero,
@@ -742,7 +744,13 @@ mod tests {
         let mut recorder = GlyphTransformRecorder(Vec::new());
         for line in layout.lines() {
             for run in glyph_runs(&line) {
-                draw_glyph_run(&mut recorder, &run, Color::BLACK, Affine::IDENTITY);
+                draw_glyph_run(
+                    &mut recorder,
+                    &run,
+                    Color::BLACK,
+                    Affine::IDENTITY,
+                    default_glyph_pixel_snap(),
+                );
             }
         }
 

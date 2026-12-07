@@ -51,14 +51,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::{Context as TaskContext, Waker};
 use style::Atom;
-use style::animation::DocumentAnimationSet;
+use style::animation::{AnimationSetKey, AnimationState, DocumentAnimationSet};
 use style::attr::{AttrIdentifier, AttrValue};
 use style::computed_value_flags::ComputedValueFlags;
 use style::data::{ElementData as StyloElementData, ElementStyles};
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::MediaType;
-use style::properties::ComputedValues;
 use style::properties::style_structs::Font;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::selector_parser::ServoElementSnapshot;
 use style::servo_arc::Arc as ServoArc;
 use style::values::GenericAtomIdent;
@@ -2515,6 +2515,69 @@ impl BaseDocument {
     /// Returns whether the node currently has an active CSS transition.
     pub fn node_has_active_transitions(&self, node_id: NodeId) -> bool {
         self.active_transition_nodes.contains(&node_id)
+    }
+
+    /// Returns whether the node currently has a running or pending CSS animation
+    /// or transition targeting a transform property (`transform`, `translate`,
+    /// `scale`, or `rotate`).
+    pub fn node_has_animating_transform(&self, node_id: NodeId) -> bool {
+        if !self.active_animation_nodes.contains(&node_id)
+            && !self.active_transition_nodes.contains(&node_id)
+        {
+            return false;
+        }
+
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+
+        let key = AnimationSetKey::new_for_non_pseudo(node.opaque());
+        let sets = self.animations.sets.read();
+        let Some(set) = sets.get(&key) else {
+            return false;
+        };
+
+        let has_transform_transition = set.transitions.iter().any(|transition| {
+            matches!(
+                transition.state,
+                AnimationState::Pending | AnimationState::Running
+            ) && matches!(
+                transition.property_animation.property_id(),
+                PropertyDeclarationId::Longhand(
+                    LonghandId::Transform
+                        | LonghandId::Translate
+                        | LonghandId::Scale
+                        | LonghandId::Rotate
+                )
+            )
+        });
+        if has_transform_transition {
+            return true;
+        }
+
+        node.is_element()
+            && set.animations.iter().any(|animation| {
+                matches!(
+                    animation.state,
+                    AnimationState::Pending | AnimationState::Running
+                ) && self
+                    .stylist
+                    .lookup_keyframes(&animation.name, BlitzNode(node))
+                    .is_some_and(|keyframes| {
+                        [
+                            LonghandId::Transform,
+                            LonghandId::Translate,
+                            LonghandId::Scale,
+                            LonghandId::Rotate,
+                        ]
+                        .into_iter()
+                        .any(|id| {
+                            keyframes
+                                .properties_changed
+                                .contains(PropertyDeclarationId::Longhand(id))
+                        })
+                    })
+            })
     }
 
     fn is_in_tab_order(&self, node: &Node) -> bool {
@@ -5682,6 +5745,112 @@ mod animation_tests {
         drop(driver);
         doc.set_capture_hook(None);
         assert!(doc.capture_hook().is_none());
+    }
+
+    #[test]
+    fn test_node_has_animating_transform() {
+        let attr = |name: QualName, value: &str| Attribute {
+            name,
+            value: value.to_string(),
+        };
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
+            r#"
+            @keyframes slide {
+                from { transform: translateY(0px); }
+                to { transform: translateY(4px); }
+            }
+            @keyframes fade {
+                from { opacity: 0.5; }
+                to { opacity: 1; }
+            }
+            #color-btn {
+                color: rgb(0, 0, 0);
+                transition: color 150ms linear;
+            }
+            #color-btn[data-active="true"] {
+                color: rgb(255, 0, 0);
+            }
+            #translate-btn {
+                translate: none;
+                transition: all 150ms linear;
+            }
+            #translate-btn[data-active="true"] {
+                translate: 0 1px;
+            }
+            #kf-transform[data-run="true"] {
+                animation: slide 150ms linear forwards;
+            }
+            #kf-opacity[data-run="true"] {
+                animation: fade 150ms linear forwards;
+            }
+            "#,
+        ));
+
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![]);
+        let color_btn = mutator.create_element(
+            qual_name!("button", html),
+            vec![attr(qual_name!("id"), "color-btn")],
+        );
+        let translate_btn = mutator.create_element(
+            qual_name!("button", html),
+            vec![attr(qual_name!("id"), "translate-btn")],
+        );
+        let kf_transform = mutator.create_element(
+            qual_name!("div", html),
+            vec![attr(qual_name!("id"), "kf-transform")],
+        );
+        let kf_opacity = mutator.create_element(
+            qual_name!("div", html),
+            vec![attr(qual_name!("id"), "kf-opacity")],
+        );
+        mutator.append_children(body, &[color_btn, translate_btn, kf_transform, kf_opacity]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        // At rest: no animating transforms.
+        doc.resolve(0.0);
+        assert!(!doc.node_has_animating_transform(color_btn));
+        assert!(!doc.node_has_animating_transform(translate_btn));
+        assert!(!doc.node_has_animating_transform(kf_transform));
+        assert!(!doc.node_has_animating_transform(kf_opacity));
+
+        // Start color-only transition, translate transition, and both keyframe animations at t=0.0.
+        {
+            let mut mutator = doc.mutate();
+            let active_attr = QualName::new(None, ns!(), LocalName::from("data-active"));
+            let run_attr = QualName::new(None, ns!(), LocalName::from("data-run"));
+            mutator.set_attribute(color_btn, active_attr.clone(), "true");
+            mutator.set_attribute(translate_btn, active_attr, "true");
+            mutator.set_attribute(kf_transform, run_attr.clone(), "true");
+            mutator.set_attribute(kf_opacity, run_attr, "true");
+        }
+        doc.resolve(0.0);
+
+        // Mid-animation at t=0.05s: only transform/translate targets report true.
+        doc.resolve(0.05);
+        assert!(doc.node_has_active_transitions(color_btn));
+        assert!(!doc.node_has_animating_transform(color_btn));
+        assert!(doc.node_has_active_transitions(translate_btn));
+        assert!(doc.node_has_animating_transform(translate_btn));
+        assert!(doc.node_has_active_animations(kf_transform));
+        assert!(doc.node_has_animating_transform(kf_transform));
+        assert!(doc.node_has_active_animations(kf_opacity));
+        assert!(!doc.node_has_animating_transform(kf_opacity));
+
+        // After completion at t=0.2s (even with forwards fill / static translate: 0 1px): all false.
+        doc.resolve(0.2);
+        assert!(!doc.node_has_animating_transform(color_btn));
+        assert!(!doc.node_has_animating_transform(translate_btn));
+        assert!(!doc.node_has_animating_transform(kf_transform));
+        assert!(!doc.node_has_animating_transform(kf_opacity));
     }
 }
 

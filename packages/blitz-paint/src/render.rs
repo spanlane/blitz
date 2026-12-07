@@ -18,9 +18,9 @@ use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
-use crate::text::{DrawTextContext, TextPaintOptions};
+use crate::text::{DrawTextContext, TextPaintOptions, default_glyph_pixel_snap};
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
-use anyrender::{AntiAliasing, PaintScene, Scene};
+use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene, Scene};
 use blitz_dom::node::{
     ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
     TextNodeData,
@@ -279,6 +279,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 y: self.initial_y - (viewport_scroll.y * self.scale),
             }),
             viewport_clip_rect,
+            false,
         );
 
         // Render debug overlay
@@ -387,6 +388,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         node_id: NodeId,
         transform: Affine,
         root: bool,
+        parent_in_transform_animation: bool,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
         let Some(styles) = node.primary_styles() else {
@@ -399,7 +401,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         {
             return;
         }
-        let cx = self.element_cx(node, *node.final_layout(), transform, None);
+        let in_transform_animation =
+            parent_in_transform_animation || self.dom.node_has_animating_transform(node_id);
+        let cx = self.element_cx(
+            node,
+            *node.final_layout(),
+            transform,
+            None,
+            in_transform_animation,
+        );
         let clipped_axes = self.clipped_axes(node, &styles);
         let clip = if cx.text_input.is_some() {
             cx.frame.text_input_clip_shape()
@@ -435,6 +445,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     TextPaintOptions {
                         scale: self.scale,
                         brush_override: Some(Color::BLACK),
+                        pixel_snap: cx.glyph_pixel_snap(),
                     },
                     node.id,
                     &mut self.draw_text_context.borrow_mut(),
@@ -449,6 +460,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     child_id,
                     self.node_transform(child, transform),
                     false,
+                    in_transform_animation,
                 );
             }
         }
@@ -470,6 +482,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
+        parent_in_transform_animation: bool,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
         let tag = node
@@ -600,8 +613,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let custom_widget_scene = None;
 
         // Apply CSS transform property (where transforms are 2d)
+        let in_transform_animation =
+            parent_in_transform_animation || self.dom.node_has_animating_transform(node_id);
 
-        let mut cx = self.element_cx(node, *node.final_layout(), transform, custom_widget_scene);
+        let mut cx = self.element_cx(
+            node,
+            *node.final_layout(),
+            transform,
+            custom_widget_scene,
+            in_transform_animation,
+        );
 
         // If this element clips its overflow it establishes a scrollport: narrow the clip
         // rectangle passed to descendants to the visible (clipped) region so that content
@@ -842,13 +863,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
+        parent_in_transform_animation: bool,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
 
         match &node.data {
-            NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
-                self.render_element(scene, node_id, parent_style_transform, clip_rect)
-            }
+            NodeData::Element(_) | NodeData::AnonymousBlock(_) => self.render_element(
+                scene,
+                node_id,
+                parent_style_transform,
+                clip_rect,
+                parent_in_transform_animation,
+            ),
             NodeData::Text(TextNodeData { .. }) => {
                 // Text nodes should never be rendered directly
                 // (they should always be rendered as part of an inline layout)
@@ -866,6 +892,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         layout: Layout,
         transform: Affine,
         custom_widget_scene: Option<&'a Scene>,
+        in_transform_animation: bool,
     ) -> ElementCx<'dom, 'a> {
         let style = node
             .stylo_element_data()
@@ -902,6 +929,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             list_item: element.list_item_data.as_deref(),
             devtools: self.dom.devtools(),
             custom_widget_scene,
+            in_transform_animation,
         }
     }
 }
@@ -956,6 +984,7 @@ struct ElementCx<'dom, 'a> {
     devtools: &'dom DevtoolSettings,
     #[cfg_attr(not(feature = "custom-widget"), expect(unused))]
     custom_widget_scene: Option<&'a Scene>,
+    in_transform_animation: bool,
 }
 
 /// Converts parley BoundingBox into peniko Rect
@@ -964,6 +993,13 @@ fn convert_rect(rect: &parley::BoundingBox) -> kurbo::Rect {
 }
 
 impl ElementCx<'_, '_> {
+    fn glyph_pixel_snap(&self) -> GlyphPixelSnap {
+        if self.in_transform_animation {
+            GlyphPixelSnap::None
+        } else {
+            default_glyph_pixel_snap()
+        }
+    }
     /// Paint overlay scrollbar thumbs for scroll containers: `overflow:
     /// scroll`, or `auto` when the content overflows (never `hidden`/`clip`,
     /// which scroll only programmatically). Thumbs appear on scroll and fade
@@ -1141,6 +1177,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    pixel_snap: self.glyph_pixel_snap(),
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1213,6 +1250,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    pixel_snap: self.glyph_pixel_snap(),
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1272,6 +1310,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    pixel_snap: self.glyph_pixel_snap(),
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1299,6 +1338,7 @@ impl ElementCx<'_, '_> {
                     hoisted_child.node_id,
                     parent_style_transform.pre_translate(pos),
                     clip_rect,
+                    self.in_transform_animation,
                 );
             }
         }
@@ -1327,7 +1367,13 @@ impl ElementCx<'_, '_> {
                 } else {
                     parent_style_transform
                 };
-                self.render_node(scene, *child_id, child_transform, clip_rect);
+                self.render_node(
+                    scene,
+                    *child_id,
+                    child_transform,
+                    clip_rect,
+                    self.in_transform_animation,
+                );
             }
         }
 
@@ -1344,6 +1390,7 @@ impl ElementCx<'_, '_> {
                     hoisted_child.node_id,
                     parent_style_transform.pre_translate(pos),
                     clip_rect,
+                    self.in_transform_animation,
                 );
             }
         }
@@ -1670,5 +1717,191 @@ fn overflow_clip_shape(
             .into()
         }
         _ => frame.padding_box_shape(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyrender::{PaintRef, RenderContext};
+    use blitz_dom::{DocumentConfig, LocalName, QualName, ns};
+    use blitz_html::HtmlDocument;
+    use blitz_traits::shell::{ColorScheme, Viewport};
+
+    #[derive(Default)]
+    struct BaselineSnapRecorder {
+        calls: Vec<(Option<Color>, GlyphPixelSnap)>,
+    }
+
+    impl RenderContext for BaselineSnapRecorder {}
+
+    impl PaintScene for BaselineSnapRecorder {
+        fn reset(&mut self) {
+            self.calls.clear();
+        }
+        fn push_layer(
+            &mut self,
+            _: Fill,
+            _: impl Into<BlendMode>,
+            _: f32,
+            _: Affine,
+            _: &impl Shape,
+            _: Option<Arc<anyrender::Filter>>,
+            _: Option<Arc<anyrender::Filter>>,
+        ) {
+        }
+        fn push_clip_layer(&mut self, _: Fill, _: Affine, _: &impl Shape) {}
+        fn push_mask_layer(&mut self, _: Fill, _: anyrender::MaskMode, _: Affine, _: &impl Shape) {}
+        fn pop_layer(&mut self) {}
+        fn stroke<'a>(
+            &mut self,
+            _: &Stroke,
+            _: Affine,
+            _: impl Into<PaintRef<'a>>,
+            _: Option<Affine>,
+            _: &impl Shape,
+            _: AntiAliasing,
+        ) {
+        }
+        fn fill<'a>(
+            &mut self,
+            _: Fill,
+            _: Affine,
+            _: impl Into<PaintRef<'a>>,
+            _: Option<Affine>,
+            _: &impl Shape,
+            _: AntiAliasing,
+        ) {
+        }
+        fn draw_image<'a>(&mut self, _: peniko::ImageBrushRef<'a>, _: Affine) {}
+        fn draw_glyphs<'a, 's: 'a>(
+            &'s mut self,
+            _: &'a peniko::FontData,
+            _: f32,
+            pixel_snap: GlyphPixelSnap,
+            _: &'a [anyrender::NormalizedCoord],
+            _: Vec2,
+            _: impl Into<peniko::StyleRef<'a>>,
+            brush: impl Into<PaintRef<'a>>,
+            _: f32,
+            _: Affine,
+            _: Option<Affine>,
+            _: impl Iterator<Item = anyrender::Glyph> + Clone,
+            _: AntiAliasing,
+        ) {
+            let color = match brush.into() {
+                PaintRef::Solid(c) => Some(c),
+                _ => None,
+            };
+            self.calls.push((color, pixel_snap));
+        }
+        fn draw_box_shadow(
+            &mut self,
+            _: Affine,
+            _: &anyrender::NonUniformRoundedRect,
+            _: Vec2,
+            _: f64,
+            _: f64,
+            _: Color,
+            _: anyrender::BoxShadowKind,
+        ) {
+        }
+    }
+
+    #[test]
+    fn animating_translate_disables_glyph_baseline_snap_for_subtree() {
+        let font_data = include_bytes!("../../blitz-dom/assets/moz-bullet-font.otf");
+        let html = r#"<!doctype html>
+            <html>
+            <head>
+                <style>
+                    #translate-btn {
+                        display: inline-flex;
+                        align-items: center;
+                        color: rgb(0, 0, 255);
+                        translate: none;
+                        transition: all 150ms linear;
+                    }
+                    #translate-btn[data-active="true"] {
+                        translate: 0 1px;
+                    }
+                    #color-btn {
+                        display: inline-flex;
+                        align-items: center;
+                        color: rgb(0, 128, 0);
+                        transition: color 150ms linear;
+                    }
+                    #color-btn[data-active="true"] {
+                        color: rgb(255, 128, 0);
+                    }
+                </style>
+            </head>
+            <body><button id="translate-btn">&#x2022;</button><button id="color-btn">&#x2022;</button></body>
+            </html>"#;
+
+        let mut doc = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                font_ctx: Some(blitz_dom::build_single_font_ctx(font_data)),
+                viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+                ..Default::default()
+            },
+        );
+        doc.resolve_at_time_origin();
+
+        let translate_btn = doc.get_element_by_id("translate-btn").unwrap();
+        let color_btn = doc.get_element_by_id("color-btn").unwrap();
+        let translate_color = Color::from_rgb8(0, 0, 255);
+        let default_snap = default_glyph_pixel_snap();
+
+        let paint_snaps = |doc: &HtmlDocument| {
+            let mut recorder = BaselineSnapRecorder::default();
+            let custom = CustomWidgetSceneMap::default();
+            let painter = BlitzDomPainter::new(doc, 1.0, 400, 300, 0.0, 0.0, &custom);
+            painter.paint_scene(&mut recorder);
+            recorder.calls
+        };
+
+        // At rest: both buttons snap baselines.
+        let rest_calls = paint_snaps(&doc);
+        assert_eq!(rest_calls.len(), 2);
+        assert!(rest_calls.iter().all(|&(_, snap)| snap == default_snap));
+
+        // Start transitions on both buttons at t=0.0, advance to t=0.05s.
+        {
+            let mut mutator = doc.mutate();
+            let attr = QualName::new(None, ns!(), LocalName::from("data-active"));
+            mutator.set_attribute(translate_btn, attr.clone(), "true");
+            mutator.set_attribute(color_btn, attr, "true");
+        }
+        doc.resolve_at_frame_time();
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.05),
+        ));
+
+        // Translate button's anonymous block child text disables baseline snapping;
+        // color-only button keeps baseline snapping enabled.
+        let active_calls = paint_snaps(&doc);
+        assert_eq!(active_calls.len(), 2);
+        for &(color, snap) in &active_calls {
+            if color == Some(translate_color) {
+                assert_eq!(snap, GlyphPixelSnap::None);
+            } else {
+                assert_eq!(snap, default_snap);
+            }
+        }
+        assert!(
+            active_calls
+                .iter()
+                .any(|&(color, snap)| color == Some(translate_color) && snap == GlyphPixelSnap::None)
+        );
+
+        // Once settled at t=0.25s: both buttons return to enabled baseline snapping.
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.25),
+        ));
+        let settled_calls = paint_snaps(&doc);
+        assert_eq!(settled_calls.len(), 2);
+        assert!(settled_calls.iter().all(|&(_, snap)| snap == default_snap));
     }
 }
