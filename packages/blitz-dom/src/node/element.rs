@@ -485,6 +485,7 @@ impl ElementData {
 
         data.flush_required_state();
         data.flush_open_state();
+        data.init_directionality();
 
         data
     }

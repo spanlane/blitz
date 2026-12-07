@@ -260,6 +260,7 @@ impl DocumentMutator<'_> {
             if let Some(parent_id) = parent_id {
                 let parent = &mut self.doc.nodes[parent_id];
                 parent.insert_damage(ALL_DAMAGE);
+                self.doc.update_ancestor_auto_directionality(parent_id);
             }
 
             self.maybe_record_node(parent_id);
@@ -288,6 +289,7 @@ impl DocumentMutator<'_> {
                 }
                 if let Some(parent_id) = parent_id {
                     self.doc.nodes[parent_id].insert_damage(ALL_DAMAGE);
+                    self.doc.update_ancestor_auto_directionality(parent_id);
                 }
                 Ok(())
             }
@@ -386,6 +388,20 @@ impl DocumentMutator<'_> {
             element.flush_open_state();
         }
 
+        let is_html = element.name.ns == ns!(html);
+        let is_dir_attr = is_html && name.ns == ns!() && name.local == local_name!("dir");
+        let is_input_type_attr = is_html
+            && name.ns == ns!()
+            && element.name.local == local_name!("input")
+            && name.local == local_name!("type");
+        let is_form_value_attr = is_html
+            && name.ns == ns!()
+            && matches!(
+                element.name.local,
+                local_name!("input") | local_name!("textarea")
+            )
+            && name.local == local_name!("value");
+
         let tag = &element.name.local;
         let attr = &name.local;
 
@@ -413,6 +429,26 @@ impl DocumentMutator<'_> {
                     &mut self.doc.layout_ctx,
                     value,
                 );
+            }
+            if is_form_value_attr {
+                self.doc.update_directionality(node_id);
+            }
+            return;
+        }
+
+        if is_dir_attr {
+            let parent_id = node.parent;
+            self.doc.update_directionality(node_id);
+            if let Some(parent_id) = parent_id {
+                self.doc.update_ancestor_auto_directionality(parent_id);
+            }
+            return;
+        }
+
+        if is_input_type_attr {
+            self.doc.update_directionality(node_id);
+            if node_is_in_document && self.doc.focus_node_id == Some(node_id) {
+                self.doc.resync_focused_element_focus_ring();
             }
             return;
         }
@@ -579,6 +615,16 @@ impl DocumentMutator<'_> {
             }
         }
 
+        let is_html = element.name.ns == ns!(html);
+        let is_dir_attr = is_html && name.ns == ns!() && name.local == local_name!("dir");
+        let is_input_type_or_form_value_attr = is_html
+            && name.ns == ns!()
+            && ((element.name.local == local_name!("input") && name.local == local_name!("type"))
+                || (matches!(
+                    element.name.local,
+                    local_name!("input") | local_name!("textarea")
+                ) && name.local == local_name!("value")));
+
         let tag = &element.name.local;
         let attr = &name.local;
 
@@ -614,6 +660,16 @@ impl DocumentMutator<'_> {
                 || (name.local == local_name!("type") && self.doc.focus_node_id == Some(node_id)))
         {
             self.doc.resync_focused_element_focus_ring();
+        }
+
+        if is_dir_attr {
+            let parent_id = self.doc.nodes[node_id].parent;
+            self.doc.update_directionality(node_id);
+            if let Some(parent_id) = parent_id {
+                self.doc.update_ancestor_auto_directionality(parent_id);
+            }
+        } else if is_input_type_or_form_value_attr {
+            self.doc.update_directionality(node_id);
         }
     }
 
@@ -680,6 +736,8 @@ impl DocumentMutator<'_> {
                 );
             }
             self.maybe_record_node(parent_id);
+            self.doc.update_ancestor_auto_directionality(parent_id);
+            self.doc.update_directionality(node_id);
         }
     }
 
@@ -717,6 +775,7 @@ impl DocumentMutator<'_> {
             }
 
             self.maybe_record_node(parent_id);
+            self.doc.update_ancestor_auto_directionality(parent_id);
         }
 
         node
@@ -746,6 +805,7 @@ impl DocumentMutator<'_> {
             }
         }
         self.maybe_record_node(node_id);
+        self.doc.update_ancestor_auto_directionality(node_id);
     }
 
     /// Restyle an in-document element whose attribute is about to change. Only the element
@@ -926,6 +986,7 @@ impl DocumentMutator<'_> {
         // detached from stop matching :focus-within. Record them while the parent links
         // are still intact; the state is transferred after the children are reattached.
         let mut focus_within_old_chain: Option<Vec<NodeId>> = None;
+        let mut old_parents: smallvec::SmallVec<[NodeId; 4]> = smallvec::SmallVec::new();
 
         // Detach the children from their old parents *before* inserting them into
         // the new parent (matching DOM `insertBefore` semantics). If a child is
@@ -945,6 +1006,9 @@ impl DocumentMutator<'_> {
             let Some(old_parent_id) = child.parent.take() else {
                 continue;
             };
+            if old_parent_id != parent_id && !old_parents.contains(&old_parent_id) {
+                old_parents.push(old_parent_id);
+            }
 
             let old_parent = &mut self.doc.nodes[old_parent_id];
             old_parent.insert_damage(ALL_DAMAGE);
@@ -997,6 +1061,16 @@ impl DocumentMutator<'_> {
                 self.process_added_subtree(child_id);
             } else if !new_parent_is_in_document && child_was_in_doc {
                 self.process_removed_subtree(child_id);
+            }
+        }
+
+        for old_parent_id in old_parents {
+            self.doc.update_ancestor_auto_directionality(old_parent_id);
+        }
+        if !child_ids.is_empty() {
+            self.doc.update_ancestor_auto_directionality(parent_id);
+            for &child_id in child_ids {
+                self.doc.update_directionality(child_id);
             }
         }
 
