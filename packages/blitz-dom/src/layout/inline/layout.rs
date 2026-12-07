@@ -1,5 +1,6 @@
 use blitz_traits::node_id::NodeId;
 use parley::{AlignmentOptions, BreakReason, IndentOptions};
+use style::values::generics::box_::BlockEllipsis;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::values::specified::text::TextOverflowSide;
 use style::values::{
@@ -25,7 +26,7 @@ use stylo_taffy::StyleFlags;
 use crate::BaseDocument;
 use crate::layout::LayoutPassState;
 use crate::layout::resolve_calc_value;
-use crate::layout::text_overflow::{self, Marker, TextOverflowLayout};
+use crate::layout::text_overflow::{self, LineClampLayout, Marker, TextOverflowLayout};
 use crate::node::{InlineLayoutBoxKind, TextBrush};
 use crate::text::parley::stylo_to_parley;
 
@@ -1052,6 +1053,19 @@ impl LayoutPassState<'_> {
             }
         }
 
+        // `line-clamp` / legacy `-webkit-line-clamp`: cap the inline formatting
+        // context's block height to the bottom of line `max_lines - 1` when more
+        // lines were laid out.
+        let counted_line_count = trailing_empty_line.unwrap_or(line_count);
+        let line_clamp_limit = self.nodes[node_id]
+            .primary_styles()
+            .and_then(|styles| effective_line_clamp(&styles));
+        let clamped_lines = line_clamp_limit.filter(|&max_lines| counted_line_count > max_lines);
+        if let Some(max_lines) = clamped_lines
+            && let Some(line) = inline_layout.layout.get(max_lines - 1)
+        {
+            height = height.min(line.metrics().block_max_coord);
+        }
         let height = height / scale;
         #[cfg(feature = "floats")]
         let height = if is_bfc_root {
@@ -1324,7 +1338,7 @@ impl LayoutPassState<'_> {
         let first_baseline = exports_baseline
             .then(|| inline_layout.layout.lines().next().map(line_baseline))
             .flatten();
-        let last_line_index = trailing_empty_line.unwrap_or(line_count).checked_sub(1);
+        let last_line_index = clamped_lines.unwrap_or(counted_line_count).checked_sub(1);
         let last_baseline = exports_baseline
             .then(|| last_line_index.and_then(|i| inline_layout.layout.get(i)))
             .flatten()
@@ -1342,6 +1356,15 @@ impl LayoutPassState<'_> {
                 scale,
                 had_floats,
             );
+            inline_layout.line_clamp = clamped_lines.map(|max_lines| {
+                self.compute_line_clamp_layout(
+                    node_id,
+                    &inline_layout.layout,
+                    max_lines,
+                    width,
+                    scale,
+                )
+            });
             inline_layout.span_cb_flags = span_cb_flags;
             inline_layout.performed = Some(crate::node::PerformedLines {
                 max_advance,
@@ -1437,6 +1460,35 @@ impl LayoutPassState<'_> {
 #[inline(always)]
 fn f32_max(a: f32, b: f32) -> f32 {
     a.max(b)
+}
+
+/// Returns the active line limit (`>= 1`) when `line-clamp` or legacy
+/// `-webkit-line-clamp` applies to this block container.
+///
+/// For legacy `-webkit-line-clamp` (`webkit_legacy == true`), matches CSS
+/// Overflow 4 / Gecko: requires `original_display` to be `-webkit-box` or
+/// `-webkit-inline-box`, `-webkit-box-orient: vertical`, and
+/// `overflow-y != visible`.
+pub(crate) fn effective_line_clamp(style: &style::properties::ComputedValues) -> Option<usize> {
+    use style::properties::longhands::_moz_box_orient::computed_value::T as BoxOrient;
+    use style::values::computed::Overflow;
+
+    let box_style = style.get_box();
+    let line_clamp = box_style.get_line_clamp();
+    let max_lines = line_clamp.max_lines.lines_value()?.0;
+    if max_lines < 1 {
+        return None;
+    }
+
+    if line_clamp.webkit_legacy {
+        let is_legacy_webkit_box = box_style.original_display.inside() == DisplayInside::WebkitBox
+            && *style.get_xul().get__moz_box_orient() == BoxOrient::Vertical;
+        if !is_legacy_webkit_box || box_style.overflow_y == Overflow::Visible {
+            return None;
+        }
+    }
+
+    Some(max_lines as usize)
 }
 
 impl BaseDocument {
@@ -1535,6 +1587,36 @@ impl BaseDocument {
             marker,
             lines,
         }))
+    }
+
+    /// The `line-clamp` / `-webkit-line-clamp` paint record for an inline root
+    /// whose laid-out line count exceeds `max_lines`.
+    fn compute_line_clamp_layout(
+        &mut self,
+        node_id: NodeId,
+        layout: &parley::Layout<TextBrush>,
+        max_lines: usize,
+        width: f32,
+        scale: f32,
+    ) -> Box<LineClampLayout<TextBrush>> {
+        let styles = self.nodes[node_id].primary_styles().map(|s| (*s).clone());
+        let ellipsis = styles.and_then(|styles| {
+            let marker_text = match &styles.get_box().get_line_clamp().block_ellipsis {
+                BlockEllipsis::Ellipsis => "\u{2026}",
+                BlockEllipsis::String(s) => s.as_ref(),
+                BlockEllipsis::NoEllipsis => return None,
+            };
+            let marker = self.shape_overflow_marker(node_id, &styles, marker_text, scale)?;
+            let last_line = layout.get(max_lines - 1)?;
+            let cut =
+                text_overflow::resolve_block_ellipsis(layout, &last_line, width, marker.advance)?;
+            Some((marker, cut))
+        });
+
+        Box::new(LineClampLayout {
+            max_lines,
+            ellipsis,
+        })
     }
 }
 
@@ -1894,6 +1976,217 @@ mod tests {
         assert!(
             visible_layout.overflow.is_none(),
             "overflow: visible must not trigger text-overflow"
+        );
+    }
+
+    #[test]
+    fn webkit_line_clamp_caps_height_and_computes_second_line_ellipsis() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let sample = "Everything you need to build modern web apps with React and Tailwind CSS.";
+        let (unclamped_id, clamped_id, short_id, two_line_id, none_id, visible_id) = {
+            let mut m = doc.mutate();
+            let html = m.create_element(qual_name!("html", html), vec![]);
+            let body = m.create_element(qual_name!("body", html), vec![style_attr("margin: 0;")]);
+
+            let unclamped = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 180px; font-size: 16px; line-height: 24px;",
+                )],
+            );
+            let unclamped_text = m.create_text_node(sample);
+            m.append_children(unclamped, &[unclamped_text]);
+
+            // Exact Tailwind v4 `.line-clamp-2` declaration block on a `<span>` inside a container.
+            let wrapper = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 180px; font-size: 16px; line-height: 24px;",
+                )],
+            );
+            let clamped = m.create_element(
+                qual_name!("span", html),
+                vec![style_attr(
+                    "overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;",
+                )],
+            );
+            let clamped_text = m.create_text_node(sample);
+            m.append_children(clamped, &[clamped_text]);
+            m.append_children(wrapper, &[clamped]);
+
+            let short = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 180px; font-size: 16px; line-height: 24px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;",
+                )],
+            );
+            let short_text = m.create_text_node("Short text");
+            m.append_children(short, &[short_text]);
+
+            let two_line = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 180px; font-size: 16px; line-height: 24px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;",
+                )],
+            );
+            let two_line_text = m.create_text_node("Everything you need to build modern");
+            m.append_children(two_line, &[two_line_text]);
+
+            // Tailwind v4 `.line-clamp-none` reset.
+            let none = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 180px; font-size: 16px; line-height: 24px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: none;",
+                )],
+            );
+            let none_text = m.create_text_node(sample);
+            m.append_children(none, &[none_text]);
+
+            // Legacy `-webkit-line-clamp` requires non-visible overflow.
+            let visible = m.create_element(
+                qual_name!("div", html),
+                vec![style_attr(
+                    "width: 180px; font-size: 16px; line-height: 24px; overflow: visible; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;",
+                )],
+            );
+            let visible_text = m.create_text_node(sample);
+            m.append_children(visible, &[visible_text]);
+
+            m.append_children(body, &[unclamped, wrapper, short, two_line, none, visible]);
+            m.append_children(html, &[body]);
+            m.append_children(root_id, &[html]);
+            (unclamped, clamped, short, two_line, none, visible)
+        };
+
+        doc.resolve(0.0);
+
+        let unclamped_height = doc
+            .get_node(unclamped_id)
+            .unwrap()
+            .final_layout()
+            .size
+            .height;
+        let unclamped_lines = lines(&doc, unclamped_id);
+        assert!(
+            unclamped_lines >= 3,
+            "sample text at 180px should wrap to >= 3 lines, got {unclamped_lines}"
+        );
+
+        let clamped_node = doc.get_node(clamped_id).unwrap();
+        let clamped_height = clamped_node.final_layout().size.height;
+        assert!(
+            clamped_height < unclamped_height,
+            "clamped 2-line height ({clamped_height}) must be strictly less than unclamped height ({unclamped_height})"
+        );
+
+        let clamped_layout = clamped_node
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        let line1_bottom = clamped_layout
+            .layout
+            .get(1)
+            .unwrap()
+            .metrics()
+            .block_max_coord;
+        assert!(
+            (clamped_height - line1_bottom).abs() <= 1.0,
+            "clamped height ({clamped_height}) should match 2nd line bottom ({line1_bottom})"
+        );
+        let clamp = clamped_layout
+            .line_clamp
+            .as_deref()
+            .expect(".line-clamp-2 on overflowing text must produce LineClampLayout");
+        assert_eq!(clamp.max_lines, 2);
+        let (marker, cut) = clamp
+            .ellipsis
+            .as_ref()
+            .expect("-webkit-line-clamp: 2 must compute a 2nd-line ellipsis marker and cut");
+        assert!(marker.advance > 0.0);
+        assert!(cut.cut_x > 0.0);
+        assert!(
+            cut.marker_x + marker.advance <= 180.5,
+            "2nd-line ellipsis right edge ({}) must not overflow container width (180)",
+            cut.marker_x + marker.advance
+        );
+
+        // Trailing whitespace before the cut must not remain visible before "…".
+        let line1 = clamped_layout.layout.get(1).unwrap();
+        let mut last_kept_is_ws = false;
+        for item in line1.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                let mut pen = gr.offset();
+                for cluster in gr.run().visual_clusters() {
+                    let start = pen;
+                    pen += cluster.advance();
+                    if !cut.hides(start, pen) {
+                        last_kept_is_ws = cluster.is_space_or_nbsp();
+                    }
+                }
+            }
+        }
+        assert!(
+            !last_kept_is_ws,
+            "trailing whitespace before block ellipsis must be trimmed"
+        );
+
+        // 1-line and 2-line texts must not trigger clamping or ellipsis.
+        let short_layout = doc
+            .get_node(short_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        assert_eq!(short_layout.layout.lines().count(), 1);
+        assert!(short_layout.line_clamp.is_none());
+
+        let two_line_layout = doc
+            .get_node(two_line_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        assert!(two_line_layout.layout.lines().count() <= 2);
+        assert!(two_line_layout.line_clamp.is_none());
+
+        // `.line-clamp-none` resets clamping and keeps full unclamped height.
+        let none_node = doc.get_node(none_id).unwrap();
+        assert!(
+            (none_node.final_layout().size.height - unclamped_height).abs() <= 1.0,
+            "line-clamp: none should preserve full height"
+        );
+        assert!(
+            none_node
+                .element_data()
+                .unwrap()
+                .inline_layout_data
+                .as_ref()
+                .unwrap()
+                .line_clamp
+                .is_none()
+        );
+
+        // `overflow: visible` disables legacy `-webkit-line-clamp`.
+        let visible_node = doc.get_node(visible_id).unwrap();
+        assert!(
+            visible_node
+                .element_data()
+                .unwrap()
+                .inline_layout_data
+                .as_ref()
+                .unwrap()
+                .line_clamp
+                .is_none()
         );
     }
 }

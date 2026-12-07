@@ -1,6 +1,6 @@
 use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
 use blitz_dom::CopyStyleGetters;
-use blitz_dom::text_overflow::{Cut, Marker, TextOverflowLayout};
+use blitz_dom::text_overflow::{Cut, LineClampLayout, Marker, TextOverflowLayout};
 use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
 use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
@@ -220,6 +220,7 @@ pub fn stroke_text<'a>(
         inline_root_id,
         context,
         None,
+        None,
     );
 }
 
@@ -233,6 +234,7 @@ pub(crate) fn stroke_text_with_overflow<'a>(
     inline_root_id: NodeId,
     context: &mut DrawTextContext,
     text_overflow: Option<TextOverflowCuts<'_>>,
+    line_clamp: Option<&LineClampLayout<TextBrush>>,
 ) {
     let options: TextPaintOptions = options.into();
     let TextPaintOptions {
@@ -291,11 +293,26 @@ pub(crate) fn stroke_text_with_overflow<'a>(
         .map_or(&[][..], |(_, cuts)| cuts)
         .iter()
         .peekable();
+    let max_lines = line_clamp.map_or(usize::MAX, |clamp| clamp.max_lines);
     for (line_index, line) in lines.enumerate() {
-        // `text-overflow`: where this line is cut, if it is truncated.
-        let cut = remaining_cuts
+        if line_index >= max_lines {
+            break;
+        }
+        // `line-clamp` block ellipsis takes precedence on the last visible line;
+        // otherwise use horizontal `text-overflow` if this line is truncated.
+        let overflow_cut = remaining_cuts
             .next_if(|(index, _)| *index == line_index)
             .map(|(_, cut)| *cut);
+        let clamp_ellipsis = line_clamp
+            .filter(|clamp| line_index + 1 == clamp.max_lines)
+            .and_then(|clamp| clamp.ellipsis.as_ref());
+        let (cut, marker) = match clamp_ellipsis {
+            Some((marker, cut)) => (Some(*cut), Some(marker)),
+            None => match (overflow_cut, text_overflow) {
+                (Some(cut), Some((overflow, _))) => (Some(cut), Some(&overflow.marker)),
+                _ => (None, None),
+            },
+        };
         // Decorations accumulated for this line, keyed by decorating box, so each box is
         // painted once (spanning all its runs) using its own font — matching Firefox, which
         // draws one decoration per box rather than one stepped segment per differently-sized
@@ -490,13 +507,13 @@ pub(crate) fn stroke_text_with_overflow<'a>(
             );
         }
 
-        if let (Some(cut), Some((overflow, _))) = (cut, text_overflow) {
+        if let (Some(cut), Some(marker)) = (cut, marker) {
             draw_text_overflow_marker(
                 scene,
                 doc,
                 transform,
                 options,
-                &overflow.marker,
+                marker,
                 cut,
                 line.metrics().baseline,
             );
@@ -1076,6 +1093,7 @@ mod tests {
                 div_id,
                 &mut ctx,
                 Some((overflow, &cuts)),
+                None,
             );
             assert!(
                 recorder.0.len() >= 2,
@@ -1094,6 +1112,83 @@ mod tests {
             assert!(
                 kept_text_glyphs < total_glyphs,
                 "truncated text must drop overflowing glyphs ({kept_text_glyphs} < {total_glyphs})"
+            );
+        }
+    }
+
+    #[test]
+    fn line_clamp_paints_only_visible_lines_and_preserves_baseline_snap() {
+        let font_data = include_bytes!("../../blitz-dom/assets/moz-bullet-font.otf");
+        // Separate bullet words with spaces so Parley wraps across 4 lines inside 60px.
+        let html = r#"<!doctype html>
+            <html><body style="margin:0;">
+                <div id="c" style="width: 60px; font-size: 16px; line-height: 20px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;">
+                    &#x2022;&#x2022; &#x2022;&#x2022; &#x2022;&#x2022; &#x2022;&#x2022; &#x2022;&#x2022; &#x2022;&#x2022; &#x2022;&#x2022; &#x2022;&#x2022;
+                </div>
+            </body></html>"#;
+        let mut doc = blitz_html::HtmlDocument::from_html(
+            html,
+            blitz_dom::DocumentConfig {
+                font_ctx: Some(blitz_dom::build_single_font_ctx(font_data)),
+                viewport: Some(blitz_traits::shell::Viewport::new(
+                    400,
+                    200,
+                    1.0,
+                    blitz_traits::shell::ColorScheme::Light,
+                )),
+                ..Default::default()
+            },
+        );
+        doc.resolve(0.0);
+
+        let div_id = doc.query_selector("#c").unwrap().unwrap();
+        let text_layout = doc
+            .get_node(div_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        assert!(
+            text_layout.layout.lines().count() >= 3,
+            "fixture must wrap to >= 3 lines"
+        );
+        let clamp = text_layout
+            .line_clamp
+            .as_deref()
+            .expect("clamped element must have LineClampLayout");
+        assert_eq!(clamp.max_lines, 2);
+        assert!(clamp.ellipsis.is_some());
+
+        for snap in [GlyphBaselineSnap::Enabled, GlyphBaselineSnap::Disabled] {
+            let mut recorder = GlyphSnapRecorder(Vec::new());
+            let mut ctx = DrawTextContext::default();
+            stroke_text_with_overflow(
+                &mut recorder,
+                text_layout.layout.lines(),
+                &doc,
+                Affine::IDENTITY,
+                TextPaintOptions {
+                    scale: 1.0,
+                    brush_override: None,
+                    baseline_snap: snap,
+                },
+                div_id,
+                &mut ctx,
+                None,
+                Some(clamp),
+            );
+            // Line 0 text run + line 1 text run + line 1 clamp ellipsis marker = 3 calls
+            // (lines >= 2 must NOT be painted).
+            assert_eq!(
+                recorder.0.len(),
+                3,
+                "expected 2 visible line runs plus 1 block ellipsis marker run"
+            );
+            assert!(
+                recorder.0.iter().all(|c| c.baseline_snap == snap),
+                "all clamped text and ellipsis runs must preserve GlyphBaselineSnap"
             );
         }
     }

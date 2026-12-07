@@ -44,6 +44,9 @@ pub struct TextLayout {
     /// Lines truncated by `text-overflow`, computed after layout
     /// (`layout::text_overflow`), consumed by the painter.
     pub overflow: Option<Box<crate::text_overflow::TextOverflowLayout<TextBrush>>>,
+    /// Active `line-clamp` / `-webkit-line-clamp` truncation for this inline
+    /// root (only `Some` when the layout exceeds the line limit).
+    pub line_clamp: Option<Box<crate::text_overflow::LineClampLayout<TextBrush>>>,
 }
 
 /// See [`TextLayout::performed`].

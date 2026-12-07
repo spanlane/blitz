@@ -440,6 +440,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     + layout.block_offset as f64;
                 let text_transform =
                     transform * Affine::translate((x * self.scale, y * self.scale));
+                let max_lines = layout
+                    .line_clamp
+                    .as_deref()
+                    .map_or(usize::MAX, |clamp| clamp.max_lines);
                 let text_overflow_cuts = cx.text_overflow_cuts();
                 let text_overflow = layout
                     .overflow
@@ -448,7 +452,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     .map(|overflow| (overflow, text_overflow_cuts));
                 crate::text::stroke_text_with_overflow(
                     scene,
-                    layout.layout.lines(),
+                    layout.layout.lines().take(max_lines),
                     self.dom,
                     text_transform,
                     TextPaintOptions {
@@ -459,6 +463,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     node.id,
                     &mut self.draw_text_context.borrow_mut(),
                     text_overflow,
+                    layout.line_clamp.as_deref(),
                 );
             }
         }
@@ -1193,7 +1198,7 @@ impl ElementCx<'_, '_> {
             .collect()
     }
 
-    /// The inline boxes of this inline root that `text-overflow` hides.
+    /// The inline boxes of this inline root hidden by `text-overflow` or `line-clamp`.
     fn text_overflow_hidden_boxes(&self) -> SmallVec<[NodeId; 8]> {
         let mut hidden = SmallVec::new();
         let Some(text_layout) = self.element.inline_layout_data.as_ref() else {
@@ -1213,6 +1218,29 @@ impl ElementCx<'_, '_> {
                     && cut.hides(ibox.x, ibox.x + ibox.width)
                 {
                     hidden.push(NodeId::from_u64(ibox.id));
+                }
+            }
+        }
+        if let Some(clamp) = text_layout.line_clamp.as_deref() {
+            if let Some((_, cut)) = &clamp.ellipsis
+                && let Some(line) = text_layout.layout.get(clamp.max_lines - 1)
+            {
+                for item in line.items() {
+                    if let PositionedLayoutItem::InlineBox(ibox) = item
+                        && ibox.kind == InlineBoxKind::InFlow
+                        && cut.hides(ibox.x, ibox.x + ibox.width)
+                    {
+                        hidden.push(NodeId::from_u64(ibox.id));
+                    }
+                }
+            }
+            for line in text_layout.layout.lines().skip(clamp.max_lines) {
+                for item in line.items() {
+                    if let PositionedLayoutItem::InlineBox(ibox) = item
+                        && ibox.kind == InlineBoxKind::InFlow
+                    {
+                        hidden.push(NodeId::from_u64(ibox.id));
+                    }
                 }
             }
         }
@@ -1237,11 +1265,16 @@ impl ElementCx<'_, '_> {
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
+            let max_lines = text_layout
+                .line_clamp
+                .as_deref()
+                .map_or(usize::MAX, |clamp| clamp.max_lines);
+
             // Render inline element backgrounds (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
             crate::text::draw_inline_backgrounds(
                 scene,
-                text_layout.layout.lines(),
+                text_layout.layout.lines().take(max_lines),
                 self.context.dom,
                 transform,
                 self.node.id,
@@ -1258,8 +1291,8 @@ impl ElementCx<'_, '_> {
                 );
             }
 
-            // Render text, cut where `text-overflow` truncates a line. Inline
-            // backgrounds above are deliberately not cut: as in Chrome, they
+            // Render text, cut where `text-overflow` or `line-clamp` truncates a line.
+            // Inline backgrounds above are deliberately not cut: as in Chrome, they
             // run on underneath the marker.
             let text_overflow_cuts = self.text_overflow_cuts();
             let text_overflow = text_layout
@@ -1270,7 +1303,7 @@ impl ElementCx<'_, '_> {
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text_with_overflow(
                 scene,
-                text_layout.layout.lines(),
+                text_layout.layout.lines().take(max_lines),
                 self.context.dom,
                 transform,
                 TextPaintOptions {
@@ -1281,6 +1314,7 @@ impl ElementCx<'_, '_> {
                 self.node.id,
                 &mut draw_text_context,
                 text_overflow,
+                text_layout.line_clamp.as_deref(),
             );
         }
     }

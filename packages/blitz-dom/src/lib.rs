@@ -54,7 +54,8 @@ mod layout;
 /// `text-overflow` data computed after layout and consumed by painters.
 pub mod text_overflow {
     pub use crate::layout::text_overflow::{
-        Cut, Marker, MarkerRun, TextOverflowLayout, TruncatedLine, overflowing_lines, resolve,
+        Cut, LineClampLayout, Marker, MarkerRun, TextOverflowLayout, TruncatedLine,
+        overflowing_lines, resolve, resolve_block_ellipsis,
     };
 }
 mod mutator;

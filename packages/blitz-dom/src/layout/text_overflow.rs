@@ -107,6 +107,18 @@ pub struct TextOverflowLayout<B: Brush> {
     pub lines: Vec<TruncatedLine>,
 }
 
+/// Clamping metadata for an inline root truncated by `line-clamp` /
+/// `-webkit-line-clamp`. Stored only when the laid-out line count exceeds
+/// [`Self::max_lines`].
+#[derive(Clone, Debug)]
+pub struct LineClampLayout<B: Brush> {
+    /// Maximum number of visible lines to paint (`>= 1`).
+    pub max_lines: usize,
+    /// Block ellipsis marker and cut position for line `max_lines - 1`, if
+    /// `block-ellipsis` is not `none`.
+    pub ellipsis: Option<(Marker<B>, Cut)>,
+}
+
 /// Where paint cuts a line for the current scroll position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cut {
@@ -422,6 +434,123 @@ pub fn resolve<B: Brush>(
     });
     let first_in_view = first_in_view?;
     let cut_x = last_fitting.map_or(first_in_view, |x| x.max(first_in_view));
+    Some(Cut {
+        cut_x,
+        marker_x: cut_x,
+        is_rtl: false,
+    })
+}
+
+/// Calls `visit(start, end, is_whitespace)` for every atom on `line` in visual
+/// order (grapheme clusters, ligatures as single atoms, and in-flow inline
+/// boxes).
+fn for_each_line_atom<'a, B: Brush>(line: &Line<'a, B>, mut visit: impl FnMut(f32, f32, bool)) {
+    let mut items = line.items().peekable();
+    while let Some(item) = items.next() {
+        let glyph_run = match item {
+            PositionedLayoutItem::InlineBox(ibox) => {
+                if ibox.kind == InlineBoxKind::InFlow {
+                    visit(ibox.x, ibox.x + ibox.width, false);
+                }
+                continue;
+            }
+            PositionedLayoutItem::GlyphRun(glyph_run) => glyph_run,
+        };
+        let run = glyph_run.run();
+        let run_start = glyph_run.offset();
+
+        let mut x = run_start;
+        let mut atom_edge = run_start;
+        let mut atom_is_ws = true;
+        let logical = !run.is_rtl();
+        let mut clusters = run.visual_clusters().peekable();
+        while let Some(cluster) = clusters.next() {
+            x += cluster.advance();
+            atom_is_ws &= cluster.is_space_or_nbsp() || cluster.is_hard_line_break();
+            let splits_ligature = match clusters.peek() {
+                Some(next) if logical => next.is_ligature_continuation(),
+                Some(_) => cluster.is_ligature_continuation(),
+                None => false,
+            };
+            if !splits_ligature {
+                visit(atom_edge.min(x), atom_edge.max(x), atom_is_ws);
+                atom_edge = x;
+                atom_is_ws = true;
+            }
+        }
+
+        while items
+            .next_if(|item| {
+                matches!(
+                    item,
+                    PositionedLayoutItem::GlyphRun(next) if next.run().index() == run.index()
+                )
+            })
+            .is_some()
+        {}
+    }
+}
+
+/// Resolve a forced block-overflow ellipsis cut (e.g. `-webkit-line-clamp` /
+/// `line-clamp`) on the last visible line.
+///
+/// Unlike horizontal `text-overflow`, the marker is placed even when the last
+/// visible line fits within `max_width`: atoms are kept up to
+/// `line_max - marker_advance` (or `line_min + marker_advance` for RTL),
+/// trailing whitespace before the cut is trimmed so `"Every "` becomes
+/// `"Every…"`, and the first non-whitespace atom is kept even if it exceeds
+/// the budget.
+pub fn resolve_block_ellipsis<B: Brush>(
+    layout: &Layout<B>,
+    line: &Line<'_, B>,
+    max_width: f32,
+    marker_advance: f32,
+) -> Option<Cut> {
+    let is_rtl = layout.is_rtl();
+    let (line_min, line_max) = line_bounds(line, max_width);
+    let metrics = line.metrics();
+
+    if is_rtl {
+        let limit = line_min + marker_advance;
+        let mut first_fitting_non_ws: Option<f32> = None;
+        let mut first_non_ws: Option<f32> = None;
+        for_each_line_atom(line, |start, _, is_ws| {
+            if is_ws {
+                return;
+            }
+            if start >= limit - EPSILON && first_fitting_non_ws.is_none_or(|x| start < x) {
+                first_fitting_non_ws = Some(start);
+            }
+            if start < line_max - EPSILON && first_non_ws.is_none_or(|x| start > x) {
+                first_non_ws = Some(start);
+            }
+        });
+        let fallback_x =
+            (metrics.inline_min_coord + metrics.offset + metrics.advance).clamp(line_min, line_max);
+        let cut_x = first_fitting_non_ws.or(first_non_ws).unwrap_or(fallback_x);
+        return Some(Cut {
+            cut_x,
+            marker_x: cut_x - marker_advance,
+            is_rtl: true,
+        });
+    }
+
+    let limit = line_max - marker_advance;
+    let mut last_fitting_non_ws: Option<f32> = None;
+    let mut first_non_ws: Option<f32> = None;
+    for_each_line_atom(line, |_, end, is_ws| {
+        if is_ws {
+            return;
+        }
+        if end <= limit + EPSILON && last_fitting_non_ws.is_none_or(|x| end > x) {
+            last_fitting_non_ws = Some(end);
+        }
+        if end > line_min + EPSILON && first_non_ws.is_none_or(|x| end < x) {
+            first_non_ws = Some(end);
+        }
+    });
+    let fallback_x = (metrics.inline_min_coord + metrics.offset).clamp(line_min, line_max);
+    let cut_x = last_fitting_non_ws.or(first_non_ws).unwrap_or(fallback_x);
     Some(Cut {
         cut_x,
         marker_x: cut_x,

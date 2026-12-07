@@ -236,6 +236,11 @@ pub fn display(input: stylo::Display) -> taffy::Display {
         stylo::DisplayInside::FlowRoot => taffy::Display::FlowRoot,
         #[cfg(feature = "block")]
         stylo::DisplayInside::TableCell => taffy::Display::Block,
+        // Legacy `-webkit-box` / `-webkit-inline-box` (when not rewritten to
+        // `flow-root`/`inline-block` by Stylo's `adjust_for_webkit_line_clamp`):
+        // lay out as a block formatting context instead of falling back to `Flex`.
+        #[cfg(feature = "block")]
+        stylo::DisplayInside::WebkitBox => taffy::Display::FlowRoot,
         // TODO: Support display:contents in Taffy
         // TODO: Support table layout in Taffy
         #[cfg(feature = "grid")]
@@ -491,6 +496,7 @@ pub fn content_alignment(
         stylo::DisplayInside::Flow
             | stylo::DisplayInside::FlowRoot
             | stylo::DisplayInside::TableCell
+            | stylo::DisplayInside::WebkitBox
     );
     let safe = primary.flags().contains(stylo::AlignFlags::SAFE)
         || (is_block_container && !primary.flags().contains(stylo::AlignFlags::UNSAFE));
@@ -1112,5 +1118,19 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
             start: self::grid_line(&pos.grid_column_start),
             end: self::grid_line(&pos.grid_column_end),
         },
+    }
+}
+
+#[cfg(all(test, feature = "block"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webkit_box_display_maps_to_flow_root() {
+        assert_eq!(display(stylo::Display::WebkitBox), taffy::Display::FlowRoot);
+        assert_eq!(
+            display(stylo::Display::WebkitInlineBox),
+            taffy::Display::FlowRoot
+        );
     }
 }
