@@ -177,7 +177,7 @@ impl Node {
             .then(|| self.primary_styles())
             .flatten()
             .map(|style| style.clone_color())
-            .map(|color| color.to_css_string());
+            .map(|color| color.into_srgb_legacy().to_css_string());
 
         match &self.data {
             NodeData::Document(_) => {}
@@ -397,6 +397,93 @@ mod tests {
             let image =
                 crate::util::parse_svg(source.as_bytes(), &Default::default(), None).unwrap();
             assert!(image.tree.root().children().is_empty(), "{source}");
+        }
+    }
+
+    fn has_visible_stroked_path(group: &usvg::Group) -> bool {
+        group.children().iter().any(|node| match node {
+            usvg::Node::Path(path) => path.is_visible() && path.stroke().is_some(),
+            usvg::Node::Group(child) => has_visible_stroked_path(child),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn svg_source_resolves_modern_current_color_to_legacy_srgb_for_usvg() {
+        for css_color in [
+            "oklch(0.556 0 0)",
+            "color-mix(in oklab, #5b8def 85%, transparent)",
+        ] {
+            let mut doc = BaseDocument::new(DocumentConfig {
+                viewport: Some(blitz_traits::shell::Viewport::new(
+                    200,
+                    200,
+                    1.0,
+                    blitz_traits::shell::ColorScheme::Light,
+                )),
+                ..Default::default()
+            });
+            let root_id = doc.root_node().id;
+            let mut mutator = doc.mutate();
+            let html = mutator.create_element(qual_name(None, ns!(html), "html"), vec![]);
+            let body = mutator.create_element(
+                qual_name(None, ns!(html), "body"),
+                vec![Attribute {
+                    name: qual_name(None, ns!(), "style"),
+                    value: format!("color: {css_color};"),
+                }],
+            );
+            let svg = mutator.create_element(
+                qual_name(None, ns!(svg), "svg"),
+                vec![
+                    Attribute {
+                        name: qual_name(None, ns!(), "viewBox"),
+                        value: "0 0 24 24".into(),
+                    },
+                    Attribute {
+                        name: qual_name(None, ns!(), "fill"),
+                        value: "none".into(),
+                    },
+                    Attribute {
+                        name: qual_name(None, ns!(), "stroke"),
+                        value: "currentColor".into(),
+                    },
+                    Attribute {
+                        name: qual_name(None, ns!(), "stroke-width"),
+                        value: "2".into(),
+                    },
+                ],
+            );
+            let path = mutator.create_element(
+                qual_name(None, ns!(svg), "path"),
+                vec![Attribute {
+                    name: qual_name(None, ns!(), "d"),
+                    value: "M5 12h14".into(),
+                }],
+            );
+            mutator.append_children(svg, &[path]);
+            mutator.append_children(body, &[svg]);
+            mutator.append_children(html, &[body]);
+            mutator.append_children(root_id, &[html]);
+            drop(mutator);
+
+            doc.resolve(0.0);
+
+            let source = doc.get_node(svg).unwrap().svg_source();
+            assert!(
+                !source.contains("oklch(") && !source.contains("oklab("),
+                "expected legacy sRGB serialization for `{css_color}`, got: {source}"
+            );
+            assert!(
+                source.contains(r#"stroke="rgb("#) || source.contains(r#"stroke="rgba("#),
+                "expected legacy rgb()/rgba() stroke attribute for `{css_color}`, got: {source}"
+            );
+
+            let image = crate::util::parse_svg(source.as_bytes(), None).unwrap();
+            assert!(
+                has_visible_stroked_path(image.tree.root()),
+                "expected usvg to parse a visible stroked path for `{css_color}`, source: {source}"
+            );
         }
     }
 }
