@@ -3,9 +3,10 @@ use crate::event::{BlitzShellEvent, BlitzShellProxy};
 use anyrender::WindowRenderer;
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
+use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::WindowId;
 
 use winit::{
@@ -26,6 +27,28 @@ pub struct BlitzApplication<Rend: WindowRenderer> {
     pending_clipboard: HashMap<AsyncRequestSerial, WindowId>,
     #[cfg(feature = "devtools")]
     pub(crate) devtools: crate::devtools::DevtoolsState,
+}
+
+/// Evaluate a window's `wakeup_deadline` against `now`.
+///
+/// When due (`deadline <= now`), clears the deadline to `None` before the caller
+/// requests a redraw (preventing a busy-loop prior to `RedrawRequested`) and
+/// returns `true`. Otherwise folds any future deadline into `next_deadline`.
+fn poll_wakeup_deadline(
+    wakeup_deadline: &mut Option<Instant>,
+    now: Instant,
+    next_deadline: &mut Option<Instant>,
+) -> bool {
+    let Some(deadline) = *wakeup_deadline else {
+        return false;
+    };
+    if deadline <= now {
+        *wakeup_deadline = None;
+        true
+    } else {
+        *next_deadline = Some(next_deadline.map_or(deadline, |next| next.min(deadline)));
+        false
+    }
 }
 
 /// Whether a document or (recursively) any of its sub-documents has the
@@ -273,13 +296,24 @@ impl<Rend: WindowRenderer> ApplicationHandler for BlitzApplication<Rend> {
         Some(self)
     }
 
-    #[cfg(target_os = "ios")]
-    fn about_to_wait(&mut self, _event_loop: &dyn ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
         for view in self.windows.values_mut() {
             if view.ios_request_redraw.get() {
                 view.window.request_redraw();
             }
         }
+
+        // Redraw each document when it asks to be (see `needs_wakeup_in`)
+        let now = Instant::now();
+        let mut next_deadline: Option<Instant> = None;
+        for view in self.windows.values_mut() {
+            if poll_wakeup_deadline(&mut view.wakeup_deadline, now, &mut next_deadline) {
+                view.request_redraw();
+            }
+        }
+        event_loop
+            .set_control_flow(next_deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -295,5 +329,64 @@ impl<Rend: WindowRenderer> ApplicationHandlerExtMacOS for BlitzApplication<Rend>
             window.handle_apple_standard_keybinding(action);
             self.proxy.send_event(BlitzShellEvent::Poll { window_id });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn poll_wakeup_deadline_selects_earliest_future_or_wait() {
+        let now = Instant::now();
+        let mut d_none = None;
+        let mut next = None;
+        assert!(!poll_wakeup_deadline(&mut d_none, now, &mut next));
+        assert_eq!(next, None);
+        assert_eq!(
+            next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+            ControlFlow::Wait
+        );
+
+        let later = now + Duration::from_millis(530);
+        let sooner = now + Duration::from_millis(120);
+        let mut d1 = Some(later);
+        let mut d2 = Some(sooner);
+        assert!(!poll_wakeup_deadline(&mut d1, now, &mut next));
+        assert!(!poll_wakeup_deadline(&mut d2, now, &mut next));
+        assert_eq!(d1, Some(later));
+        assert_eq!(d2, Some(sooner));
+        assert_eq!(next, Some(sooner));
+        assert_eq!(
+            next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+            ControlFlow::WaitUntil(sooner)
+        );
+    }
+
+    #[test]
+    fn poll_wakeup_deadline_clears_due_and_exact_deadlines_before_redraw() {
+        let base = Instant::now();
+        let now = base + Duration::from_millis(530);
+        let future = now + Duration::from_millis(200);
+
+        // Past deadline clears itself and requests redraw without poisoning next_deadline.
+        let mut past_deadline = Some(base);
+        let mut next = None;
+        assert!(poll_wakeup_deadline(&mut past_deadline, now, &mut next));
+        assert_eq!(past_deadline, None);
+        assert_eq!(next, None);
+
+        // Exact boundary (deadline == now) also clears and requests redraw.
+        let mut exact_deadline = Some(now);
+        assert!(poll_wakeup_deadline(&mut exact_deadline, now, &mut next));
+        assert_eq!(exact_deadline, None);
+        assert_eq!(next, None);
+
+        // Remaining future window still schedules WaitUntil(future).
+        let mut future_deadline = Some(future);
+        assert!(!poll_wakeup_deadline(&mut future_deadline, now, &mut next));
+        assert_eq!(future_deadline, Some(future));
+        assert_eq!(next, Some(future));
     }
 }

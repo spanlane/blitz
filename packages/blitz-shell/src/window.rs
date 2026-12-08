@@ -136,6 +136,10 @@ pub struct View<Rend: WindowRenderer> {
     // See https://github.com/rust-windowing/winit/issues/3406
     #[cfg(target_os = "ios")]
     pub ios_request_redraw: std::cell::Cell<bool>,
+
+    /// When the document next needs a redraw without further input (see
+    /// [`needs_wakeup_in`](blitz_dom::BaseDocument::needs_wakeup_in)).
+    pub(crate) wakeup_deadline: Option<Instant>,
 }
 
 impl<Rend: WindowRenderer> Drop for View<Rend> {
@@ -247,6 +251,8 @@ impl<Rend: WindowRenderer> View<Rend> {
 
             #[cfg(target_os = "ios")]
             ios_request_redraw: std::cell::Cell::new(false),
+
+            wakeup_deadline: None,
         }
     }
 
@@ -266,6 +272,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         inner.set_shell_provider(shell_provider);
         drop(inner);
 
+        self.wakeup_deadline = None;
         self.poll();
         self.request_redraw();
 
@@ -297,6 +304,39 @@ impl<Rend: WindowRenderer> View<Rend> {
     /// The current time on the clock which drives the document's frame times
     pub fn now(&self) -> Timestamp {
         Timestamp::from_duration(self.clock_origin.elapsed())
+    }
+
+    /// Schedule the next redraw the document needs without further input (see
+    /// [`needs_wakeup_in`](blitz_dom::BaseDocument::needs_wakeup_in)).
+    fn update_wakeup_deadline(&mut self, now: Timestamp) {
+        let inner = self.doc.inner();
+        let animation_time = (now - inner.time_origin()).as_secs_f64();
+        let delay = inner.needs_wakeup_in(animation_time);
+        drop(inner);
+        self.wakeup_deadline = compute_wakeup_deadline(
+            self.is_visible,
+            self.renderer.is_active(),
+            delay,
+            Instant::now(),
+        );
+    }
+
+    /// Refresh `wakeup_deadline` after dispatching an input event without
+    /// pushing an already-due deadline into the future before the next resolve.
+    fn refresh_wakeup_deadline_after_input(&mut self) {
+        let now_ts = self.now();
+        let inner = self.doc.inner();
+        let animation_time = (now_ts - inner.time_origin()).as_secs_f64();
+        let delay = inner.needs_wakeup_in(animation_time);
+        drop(inner);
+        let now = Instant::now();
+        let next = compute_wakeup_deadline(
+            self.is_visible,
+            self.renderer.is_active(),
+            delay,
+            now,
+        );
+        self.wakeup_deadline = reconcile_input_wakeup_deadline(self.wakeup_deadline, next, now);
     }
 }
 
@@ -353,6 +393,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         self.waker = Some(create_waker(&self.proxy, window_id));
         let now = self.now();
         self.doc.resolve_and_settle(now, self.waker.as_ref());
+        self.update_wakeup_deadline(now);
         let mut inner = self.doc.inner_mut();
         let (width, height) = inner.viewport().window_size;
         let scale = inner.viewport().scale_f64();
@@ -384,6 +425,7 @@ impl<Rend: WindowRenderer> View<Rend> {
 
     pub fn suspend(&mut self) {
         self.waker = None;
+        self.wakeup_deadline = None;
         self.renderer.suspend();
 
         #[cfg(feature = "custom-widget")]
@@ -428,6 +470,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         let is_visible = self.is_visible;
 
         self.doc.resolve_and_settle(now, self.waker.as_ref());
+        self.update_wakeup_deadline(now);
 
         let mut inner = self.doc.inner_mut();
 
@@ -649,6 +692,7 @@ impl<Rend: WindowRenderer> View<Rend> {
             self.now(),
         );
         self.doc.handle_ui_event(event);
+        self.refresh_wakeup_deadline_after_input();
     }
 
     /// Tell the drag that is over the window that it has moved
@@ -697,6 +741,8 @@ impl<Rend: WindowRenderer> View<Rend> {
                 self.is_visible = !is_occluded;
                 if self.is_visible {
                     self.request_redraw();
+                } else {
+                    self.wakeup_deadline = None;
                 }
             },
             WindowEvent::SurfaceResized(physical_size) => {
@@ -729,7 +775,11 @@ impl<Rend: WindowRenderer> View<Rend> {
                 inner.viewport_mut().color_scheme = color_scheme;
             }
             WindowEvent::Ime(ime_event) => {
-                self.doc.handle_ui_event(UiEvent::new(UiEventData::Ime(winit_ime_to_blitz(ime_event)), now));
+                self.doc.handle_ui_event(UiEvent::new(
+                    UiEventData::Ime(winit_ime_to_blitz(ime_event)),
+                    now,
+                ));
+                self.refresh_wakeup_deadline_after_input();
                 self.request_redraw();
             },
             WindowEvent::ModifiersChanged(new_state) => {
@@ -790,6 +840,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                 let event = UiEvent::new(event, now);
 
                 self.doc.handle_ui_event(event);
+                self.refresh_wakeup_deadline_after_input();
             }
             WindowEvent::PointerEntered { /*device_id*/.. } => {}
             WindowEvent::PointerLeft { position, primary, kind, .. } => {
@@ -939,6 +990,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                 let event = UiEvent::new(event, now);
 
                 self.doc.handle_ui_event(event);
+                self.refresh_wakeup_deadline_after_input();
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, phase, source, .. } => {
@@ -973,8 +1025,12 @@ impl<Rend: WindowRenderer> View<Rend> {
                 };
 
                 self.doc.handle_ui_event(UiEvent::new(UiEventData::Wheel(event), now));
+                self.refresh_wakeup_deadline_after_input();
             }
-            WindowEvent::Focused(_) => {}
+            WindowEvent::Focused(is_focused) => {
+                self.doc.inner_mut().set_window_focused(is_focused);
+                self.refresh_wakeup_deadline_after_input();
+            }
             WindowEvent::TouchpadPressure { .. } => {}
             WindowEvent::PinchGesture { delta, phase, .. } => {
                 if delta.is_finite() && delta != 0.0 {
@@ -1039,9 +1095,34 @@ impl<Rend: WindowRenderer> View<Rend> {
     }
 }
 
+fn compute_wakeup_deadline(
+    is_visible: bool,
+    renderer_is_active: bool,
+    wakeup_in: Option<std::time::Duration>,
+    now: Instant,
+) -> Option<Instant> {
+    if !is_visible || !renderer_is_active {
+        return None;
+    }
+    wakeup_in.map(|delay| now + delay)
+}
+
+fn reconcile_input_wakeup_deadline(
+    existing: Option<Instant>,
+    next: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    match (existing, next) {
+        (_, None) => None,
+        (Some(existing), Some(_)) if existing <= now => Some(existing),
+        (_, Some(deadline)) => Some(deadline),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn content_size_subtracts_safe_area() {
@@ -1056,5 +1137,50 @@ mod tests {
         let size = PhysicalSize::new(100, 50);
         let insets = PhysicalInsets::new(40, 80, 40, 80);
         assert_eq!(content_size(size, insets), (0, 0));
+    }
+
+    #[test]
+    fn compute_wakeup_deadline_requires_visible_and_active_renderer() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(530);
+
+        assert_eq!(compute_wakeup_deadline(false, true, Some(delay), now), None);
+        assert_eq!(compute_wakeup_deadline(true, false, Some(delay), now), None);
+        assert_eq!(compute_wakeup_deadline(true, true, None, now), None);
+        assert_eq!(
+            compute_wakeup_deadline(true, true, Some(delay), now),
+            Some(now + delay)
+        );
+    }
+
+    #[test]
+    fn reconcile_input_wakeup_deadline_preserves_overdue_and_clears_none() {
+        let base = Instant::now();
+        let now = base + Duration::from_millis(535);
+        let overdue = base + Duration::from_millis(530);
+        let pushed_next = now + Duration::from_millis(525);
+
+        // Unrelated input after a deadline is due must not skip the pending wakeup.
+        assert_eq!(
+            reconcile_input_wakeup_deadline(Some(overdue), Some(pushed_next), now),
+            Some(overdue)
+        );
+
+        // Input that cancels wakeups (e.g. blur, range selection, IME preedit) clears immediately.
+        assert_eq!(
+            reconcile_input_wakeup_deadline(Some(overdue), None, now),
+            None
+        );
+
+        // Future or absent deadlines adopt the freshly computed deadline.
+        let future = now + Duration::from_millis(100);
+        assert_eq!(
+            reconcile_input_wakeup_deadline(Some(future), Some(pushed_next), now),
+            Some(pushed_next)
+        );
+        assert_eq!(
+            reconcile_input_wakeup_deadline(None, Some(pushed_next), now),
+            Some(pushed_next)
+        );
     }
 }
