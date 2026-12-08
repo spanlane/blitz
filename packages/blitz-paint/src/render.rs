@@ -1356,7 +1356,10 @@ impl ElementCx<'_, '_> {
                         AntiAliasing::Enabled,
                     );
                 }
-                if let Some(cursor) = input_data.editor.cursor_geometry(1.5) {
+                if self.context.dom.is_caret_visible()
+                    && input_data.editor.raw_selection().is_collapsed()
+                    && let Some(cursor) = input_data.editor.cursor_geometry(1.5)
+                {
                     let color = self.style.get_inherited_text().color;
                     let caret_color = match &self.style.get_inherited_ui().caret_color.0 {
                         ColorOrAuto::Auto => color,

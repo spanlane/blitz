@@ -424,6 +424,7 @@ impl DocumentMutator<'_> {
         }
 
         if *attr == local_name!("value") {
+            let mut updated_text_input = false;
             if let Some(input_data) = element.text_input_data_mut() {
                 // Update text input value
                 input_data.set_text(
@@ -431,6 +432,10 @@ impl DocumentMutator<'_> {
                     &mut self.doc.layout_ctx,
                     value,
                 );
+                updated_text_input = true;
+            }
+            if updated_text_input && self.doc.focus_node_id == Some(node_id) {
+                self.doc.reset_caret_blink();
             }
             if is_form_value_attr {
                 self.doc.update_directionality(node_id);
@@ -609,6 +614,7 @@ impl DocumentMutator<'_> {
         }
 
         // Update text input value
+        let mut cleared_text_input = false;
         if name.local == local_name!("value") {
             if let Some(input_data) = element.text_input_data_mut() {
                 input_data.set_text(
@@ -616,6 +622,7 @@ impl DocumentMutator<'_> {
                     &mut self.doc.layout_ctx,
                     "",
                 );
+                cleared_text_input = true;
             }
         }
 
@@ -657,6 +664,10 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
+        }
+
+        if cleared_text_input && self.doc.focus_node_id == Some(node_id) {
+            self.doc.reset_caret_blink();
         }
 
         if node_is_in_document
