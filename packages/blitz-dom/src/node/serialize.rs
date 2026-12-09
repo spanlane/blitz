@@ -467,7 +467,7 @@ mod tests {
             mutator.append_children(root_id, &[html]);
             drop(mutator);
 
-            doc.resolve(0.0);
+            doc.resolve_at_frame_time();
 
             let source = doc.get_node(svg).unwrap().svg_source();
             assert!(
@@ -479,7 +479,7 @@ mod tests {
                 "expected legacy rgb()/rgba() stroke attribute for `{css_color}`, got: {source}"
             );
 
-            let image = crate::util::parse_svg(source.as_bytes(), None).unwrap();
+            let image = crate::util::parse_svg(source.as_bytes(), &doc.font_ctx, None).unwrap();
             assert!(
                 has_visible_stroked_path(image.tree.root()),
                 "expected usvg to parse a visible stroked path for `{css_color}`, source: {source}"

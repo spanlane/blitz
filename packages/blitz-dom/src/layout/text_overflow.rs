@@ -20,7 +20,7 @@
 //!
 //! [`TextLayout`]: crate::node::TextLayout
 
-use parley::{Brush, Cluster, FontData, InlineBoxKind, Layout, Line, PositionedLayoutItem, Run};
+use parley::{Brush, Cluster, FontData, Layout, Line, PositionedLayoutItem, Run};
 
 /// Slack for float rounding when comparing positions (layout units).
 const EPSILON: f32 = 0.01;
@@ -222,9 +222,7 @@ fn for_each_atom_in_view<'a, B: Brush>(
                 if ibox.x >= view_end {
                     return;
                 }
-                if ibox.kind == InlineBoxKind::InFlow {
-                    visit(ibox.x, ibox.x + ibox.width);
-                }
+                visit(ibox.x, ibox.x + ibox.width);
                 continue;
             }
             PositionedLayoutItem::GlyphRun(glyph_run) => glyph_run,
@@ -449,9 +447,7 @@ fn for_each_line_atom<'a, B: Brush>(line: &Line<'a, B>, mut visit: impl FnMut(f3
     while let Some(item) = items.next() {
         let glyph_run = match item {
             PositionedLayoutItem::InlineBox(ibox) => {
-                if ibox.kind == InlineBoxKind::InFlow {
-                    visit(ibox.x, ibox.x + ibox.width, false);
-                }
+                visit(ibox.x, ibox.x + ibox.width, false);
                 continue;
             }
             PositionedLayoutItem::GlyphRun(glyph_run) => glyph_run,

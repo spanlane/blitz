@@ -1918,7 +1918,7 @@ mod tests {
             (narrow, wide, visible)
         };
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         let narrow_layout = doc
             .get_node(narrow_id)
@@ -2062,7 +2062,7 @@ mod tests {
             (unclamped, clamped, short, two_line, none, visible)
         };
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         let unclamped_height = doc
             .get_node(unclamped_id)

@@ -1897,7 +1897,7 @@ mod test {
         mutator.append_children(html, &ids);
         mutator.append_children(root_id, &[html]);
         drop(mutator);
-        document.resolve(0.0);
+        document.resolve_at_frame_time();
         (document, ids)
     }
 
@@ -2003,7 +2003,7 @@ mod test {
             mutator.set_attribute(input_id, qual_name!("value"), "Alice");
             mutator.set_attribute(textarea_id, qual_name!("value"), "Hello");
         }
-        document.resolve(0.0);
+        document.resolve_at_frame_time();
         assert!(active_placeholder(&document, input_id).is_none());
         assert!(active_placeholder(&document, textarea_id).is_none());
 
@@ -2013,7 +2013,7 @@ mod test {
             mutator.clear_attribute(input_id, qual_name!("value"));
             mutator.clear_attribute(textarea_id, qual_name!("value"));
         }
-        document.resolve(0.0);
+        document.resolve_at_frame_time();
         assert_eq!(
             active_placeholder(&document, input_id)
                 .expect("input placeholder restored")

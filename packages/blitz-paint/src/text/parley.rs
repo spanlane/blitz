@@ -922,7 +922,7 @@ mod tests {
 
     struct GlyphSnapCall {
         glyph_count: usize,
-        baseline_snap: GlyphBaselineSnap,
+        pixel_snap: GlyphPixelSnap,
     }
 
     struct GlyphSnapRecorder(Vec<GlyphSnapCall>);
@@ -976,7 +976,7 @@ mod tests {
             &'s mut self,
             _: &'a peniko::FontData,
             _: f32,
-            _: bool,
+            pixel_snap: GlyphPixelSnap,
             _: &'a [anyrender::NormalizedCoord],
             _: kurbo::Vec2,
             _: impl Into<peniko::StyleRef<'a>>,
@@ -989,28 +989,7 @@ mod tests {
         ) {
             self.0.push(GlyphSnapCall {
                 glyph_count: glyphs.count(),
-                baseline_snap: GlyphBaselineSnap::Enabled,
-            });
-        }
-        fn draw_glyphs_with_baseline_snap<'a, 's: 'a>(
-            &'s mut self,
-            _: &'a peniko::FontData,
-            _: f32,
-            _: bool,
-            _: &'a [anyrender::NormalizedCoord],
-            _: kurbo::Vec2,
-            _: impl Into<peniko::StyleRef<'a>>,
-            _: impl Into<anyrender::PaintRef<'a>>,
-            _: f32,
-            _: Affine,
-            _: Option<Affine>,
-            glyphs: impl Iterator<Item = anyrender::Glyph> + Clone,
-            _: AntiAliasing,
-            baseline_snap: GlyphBaselineSnap,
-        ) {
-            self.0.push(GlyphSnapCall {
-                glyph_count: glyphs.count(),
-                baseline_snap,
+                pixel_snap,
             });
         }
         fn draw_box_shadow(
@@ -1028,7 +1007,7 @@ mod tests {
 
     #[test]
     fn text_overflow_marker_paints_and_preserves_baseline_snap() {
-        let font_data = include_bytes!("../../blitz-dom/assets/moz-bullet-font.otf");
+        let font_data = include_bytes!("../../../blitz-dom/assets/moz-bullet-font.otf");
         let html = r#"<!doctype html>
             <html><body style="margin:0;">
                 <div id="t" style="width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px;">
@@ -1048,7 +1027,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        doc.resolve(0.0);
+        doc.resolve_at_time_origin();
 
         let div_id = doc.query_selector("#t").unwrap().unwrap();
         let text_layout = doc
@@ -1077,7 +1056,7 @@ mod tests {
         .expect("cut must resolve");
         let cuts = [(0usize, cut)];
 
-        for snap in [GlyphBaselineSnap::Enabled, GlyphBaselineSnap::Disabled] {
+        for snap in [default_glyph_pixel_snap(), GlyphPixelSnap::None] {
             let mut recorder = GlyphSnapRecorder(Vec::new());
             let mut ctx = DrawTextContext::default();
             stroke_text_with_overflow(
@@ -1088,7 +1067,7 @@ mod tests {
                 TextPaintOptions {
                     scale: 1.0,
                     brush_override: None,
-                    baseline_snap: snap,
+                    pixel_snap: snap,
                 },
                 div_id,
                 &mut ctx,
@@ -1102,8 +1081,8 @@ mod tests {
             let marker_call = recorder.0.last().unwrap();
             assert!(marker_call.glyph_count >= 1, "marker must emit glyph(s)");
             assert_eq!(
-                marker_call.baseline_snap, snap,
-                "ellipsis marker must preserve GlyphBaselineSnap"
+                marker_call.pixel_snap, snap,
+                "ellipsis marker must preserve GlyphPixelSnap"
             );
             let kept_text_glyphs: usize = recorder.0[..recorder.0.len() - 1]
                 .iter()
@@ -1118,7 +1097,7 @@ mod tests {
 
     #[test]
     fn line_clamp_paints_only_visible_lines_and_preserves_baseline_snap() {
-        let font_data = include_bytes!("../../blitz-dom/assets/moz-bullet-font.otf");
+        let font_data = include_bytes!("../../../blitz-dom/assets/moz-bullet-font.otf");
         // Separate bullet words with spaces so Parley wraps across 4 lines inside 60px.
         let html = r#"<!doctype html>
             <html><body style="margin:0;">
@@ -1139,7 +1118,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        doc.resolve(0.0);
+        doc.resolve_at_time_origin();
 
         let div_id = doc.query_selector("#c").unwrap().unwrap();
         let text_layout = doc
@@ -1161,7 +1140,7 @@ mod tests {
         assert_eq!(clamp.max_lines, 2);
         assert!(clamp.ellipsis.is_some());
 
-        for snap in [GlyphBaselineSnap::Enabled, GlyphBaselineSnap::Disabled] {
+        for snap in [default_glyph_pixel_snap(), GlyphPixelSnap::None] {
             let mut recorder = GlyphSnapRecorder(Vec::new());
             let mut ctx = DrawTextContext::default();
             stroke_text_with_overflow(
@@ -1172,7 +1151,7 @@ mod tests {
                 TextPaintOptions {
                     scale: 1.0,
                     brush_override: None,
-                    baseline_snap: snap,
+                    pixel_snap: snap,
                 },
                 div_id,
                 &mut ctx,
@@ -1187,8 +1166,8 @@ mod tests {
                 "expected 2 visible line runs plus 1 block ellipsis marker run"
             );
             assert!(
-                recorder.0.iter().all(|c| c.baseline_snap == snap),
-                "all clamped text and ellipsis runs must preserve GlyphBaselineSnap"
+                recorder.0.iter().all(|c| c.pixel_snap == snap),
+                "all clamped text and ellipsis runs must preserve GlyphPixelSnap"
             );
         }
     }

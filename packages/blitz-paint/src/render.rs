@@ -29,7 +29,7 @@ use blitz_dom::text_overflow::{self, Cut};
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
 use blitz_traits::devtools::DevtoolSettings;
 use blitz_traits::events::Point as BlitzPoint;
-use parley::{InlineBoxKind, PositionedLayoutItem};
+use parley::PositionedLayoutItem;
 use smallvec::SmallVec;
 
 use style::values::computed::{BorderCornerRadius, ColorOrAuto};
@@ -1214,7 +1214,6 @@ impl ElementCx<'_, '_> {
             };
             for item in line.items() {
                 if let PositionedLayoutItem::InlineBox(ibox) = item
-                    && ibox.kind == InlineBoxKind::InFlow
                     && cut.hides(ibox.x, ibox.x + ibox.width)
                 {
                     hidden.push(NodeId::from_u64(ibox.id));
@@ -1227,7 +1226,6 @@ impl ElementCx<'_, '_> {
             {
                 for item in line.items() {
                     if let PositionedLayoutItem::InlineBox(ibox) = item
-                        && ibox.kind == InlineBoxKind::InFlow
                         && cut.hides(ibox.x, ibox.x + ibox.width)
                     {
                         hidden.push(NodeId::from_u64(ibox.id));
@@ -1236,9 +1234,7 @@ impl ElementCx<'_, '_> {
             }
             for line in text_layout.layout.lines().skip(clamp.max_lines) {
                 for item in line.items() {
-                    if let PositionedLayoutItem::InlineBox(ibox) = item
-                        && ibox.kind == InlineBoxKind::InFlow
-                    {
+                    if let PositionedLayoutItem::InlineBox(ibox) = item {
                         hidden.push(NodeId::from_u64(ibox.id));
                     }
                 }

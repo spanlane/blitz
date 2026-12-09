@@ -5813,6 +5813,7 @@ mod animation_tests {
 
     #[test]
     fn test_node_has_animating_transform() {
+        use crate::QualName;
         let attr = |name: QualName, value: &str| Attribute {
             name,
             value: value.to_string(),
@@ -5880,7 +5881,7 @@ mod animation_tests {
         drop(mutator);
 
         // At rest: no animating transforms.
-        doc.resolve(0.0);
+        doc.resolve_at_time_origin();
         assert!(!doc.node_has_animating_transform(color_btn));
         assert!(!doc.node_has_animating_transform(translate_btn));
         assert!(!doc.node_has_animating_transform(kf_transform));
@@ -5896,10 +5897,10 @@ mod animation_tests {
             mutator.set_attribute(kf_transform, run_attr.clone(), "true");
             mutator.set_attribute(kf_opacity, run_attr, "true");
         }
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         // Mid-animation at t=0.05s: only transform/translate targets report true.
-        doc.resolve(0.05);
+        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_secs_f64(0.05)));
         assert!(doc.node_has_active_transitions(color_btn));
         assert!(!doc.node_has_animating_transform(color_btn));
         assert!(doc.node_has_active_transitions(translate_btn));
@@ -5910,7 +5911,7 @@ mod animation_tests {
         assert!(!doc.node_has_animating_transform(kf_opacity));
 
         // After completion at t=0.2s (even with forwards fill / static translate: 0 1px): all false.
-        doc.resolve(0.2);
+        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_secs_f64(0.2)));
         assert!(!doc.node_has_animating_transform(color_btn));
         assert!(!doc.node_has_animating_transform(translate_btn));
         assert!(!doc.node_has_animating_transform(kf_transform));

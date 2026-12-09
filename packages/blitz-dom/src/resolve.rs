@@ -192,7 +192,6 @@ impl BaseDocument {
             self.clear_keyboard_active_node();
         }
         self.resolve_caret_blink(current_time_for_animations);
-        }
 
         let mut subdoc_is_animating = false;
         for &node_id in &self.sub_document_nodes {

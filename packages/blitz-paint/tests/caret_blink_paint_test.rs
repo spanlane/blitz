@@ -80,7 +80,7 @@ impl PaintScene for FillRecorder {
         &'s mut self,
         _font: &'a FontData,
         _font_size: f32,
-        _hint: bool,
+        _hint: anyrender::GlyphPixelSnap,
         _normalized_coords: &'a [anyrender::NormalizedCoord],
         _embolden: kurbo::Vec2,
         _style: impl Into<StyleRef<'a>>,
@@ -138,7 +138,7 @@ fn make_input_doc() -> (HtmlDocument, NodeId) {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
     let input_id = doc.get_element_by_id("target").expect("input element");
     (doc, input_id)
 }
@@ -153,23 +153,23 @@ fn paint_gates_caret_on_blink_phase_range_selection_and_window_focus() {
 
     // Focused input at t=0.0 paints the caret bar with `caret-color` and no selection fill.
     assert!(doc.set_focus_to(input_id));
-    doc.resolve(0.0);
+    doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
     assert_eq!(count_color_fills(&mut doc, CARET_COLOR), 1);
     assert_eq!(count_color_fills(&mut doc, SELECTION_COLOR), 0);
 
     // At t=0.53 (blinked off), caret bar is omitted.
-    doc.resolve(0.53);
+    doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.53)));
     assert_eq!(count_color_fills(&mut doc, CARET_COLOR), 0);
 
     // At t=1.06 (blinked back on), caret bar is painted again.
-    doc.resolve(1.06);
+    doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.06)));
     assert_eq!(count_color_fills(&mut doc, CARET_COLOR), 1);
 
     // Non-collapsed range selection paints selection fill WITHOUT a caret bar.
     doc.with_text_input(input_id, |mut driver| {
         driver.select_all();
     });
-    doc.resolve(1.06);
+    doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.06)));
     assert_eq!(
         count_color_fills(&mut doc, CARET_COLOR),
         0,
@@ -184,7 +184,7 @@ fn paint_gates_caret_on_blink_phase_range_selection_and_window_focus() {
     doc.with_text_input(input_id, |mut driver| {
         driver.collapse_selection();
     });
-    doc.resolve(1.20);
+    doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.20)));
     assert_eq!(count_color_fills(&mut doc, CARET_COLOR), 1);
     assert_eq!(count_color_fills(&mut doc, SELECTION_COLOR), 0);
 
