@@ -66,11 +66,62 @@ pub struct TableContext {
 pub struct TableCell {
     // kind: TableItemKind,
     pub node_id: NodeId,
+    /// Non-table-internal children grouped into this anonymous `table-cell` per
+    /// CSS 2.1 §17.2.1. Empty for explicit `display: table-cell` elements.
+    anon_children: Vec<NodeId>,
+    /// Whether this anonymous cell originated in an anonymous row (at `table` or
+    /// row-group level) with no active `rowspan` from earlier rows, so it should
+    /// span all columns (`1 / -1`) if it is the sole cell in its row.
+    span_full_row: bool,
     /// Index (into `TableContext::rows`) of the row the cell originates in
     pub row: u16,
     /// Index of the column the cell originates in
     pub column: u16,
     style: taffy::Style<Atom>,
+}
+
+/// The enclosing table container kind while walking table descendants per CSS 2.1 §17.2.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableContainerKind {
+    Table,
+    RowGroup,
+    Row,
+}
+
+/// Tracks open anonymous table objects for contiguous runs of non-table-internal
+/// (or orphaned `table-cell`) siblings within a table container.
+#[derive(Debug, Default)]
+struct AnonymousRunState {
+    /// Index into `TableContext::cells` of the currently open anonymous `table-cell`.
+    open_anon_cell: Option<usize>,
+    /// Whether an anonymous `table-row` is currently open at the `Table` or `RowGroup` level.
+    open_anon_row: bool,
+}
+
+impl AnonymousRunState {
+    fn close_cell(&mut self) {
+        self.open_anon_cell = None;
+    }
+
+    fn close(&mut self) {
+        self.open_anon_cell = None;
+        self.open_anon_row = false;
+    }
+}
+
+/// Start an anonymous `table-row` per CSS 2.1 §17.2.1 and return whether no earlier
+/// row currently has an active `rowspan` overlapping this row.
+fn start_anonymous_row(row: &mut u16, cursor: &mut ColumnCursor, rows: &mut Vec<TableRow>) -> bool {
+    let has_active_rowspan = cursor.rowspans.iter().any(|&r| r > 0);
+    *row += 1;
+    cursor.start_row();
+    rows.push(TableRow {
+        node_id: NodeId::default(),
+        group: None,
+        height: None,
+        is_constrained: false,
+    });
+    !has_active_rowspan
 }
 
 /// Tracks the current column position while walking the table's cells, so that
@@ -273,8 +324,10 @@ pub(crate) fn build_table_context(
         }
     };
     for order in 0..3 {
+        let mut run = AnonymousRunState::default();
         for child_id in children.iter().copied() {
             if row_group_order(doc, child_id) != order {
+                run.close();
                 continue;
             }
             collect_table_cells(
@@ -283,6 +336,8 @@ pub(crate) fn build_table_context(
                 wm,
                 is_fixed,
                 border_collapse,
+                TableContainerKind::Table,
+                &mut run,
                 &mut row,
                 &mut cursor,
                 &mut cells,
@@ -292,6 +347,22 @@ pub(crate) fn build_table_context(
                 &mut first_cell_border,
                 &mut percent_columns,
             );
+        }
+    }
+    if cells.iter().any(|cell| cell.span_full_row) {
+        let mut cells_in_row = vec![0usize; rows.len()];
+        for cell in &cells {
+            if let Some(count) = cells_in_row.get_mut(cell.row as usize) {
+                *count += 1;
+            }
+        }
+        for cell in &mut cells {
+            if cell.span_full_row && cells_in_row.get(cell.row as usize) == Some(&1) {
+                cell.style.grid_column = taffy::Line {
+                    start: style_helpers::line(1),
+                    end: style_helpers::line(-1),
+                };
+            }
         }
     }
     let remaining_column = if is_fixed {
@@ -416,7 +487,14 @@ pub(crate) fn build_table_context(
 
     let layout_children = cells
         .iter()
-        .map(|cell| cell.node_id)
+        .flat_map(|cell| {
+            if cell.anon_children.is_empty() {
+                std::slice::from_ref(&cell.node_id)
+            } else {
+                cell.anon_children.as_slice()
+            }
+        })
+        .copied()
         .chain(oof_children.iter().map(|(node_id, _)| *node_id))
         .collect();
     let root_node = &mut doc.nodes[table_root_node_id];
@@ -521,6 +599,8 @@ fn collect_table_cells(
     wm: WritingMode,
     is_fixed: bool,
     border_collapse: BorderCollapse,
+    parent: TableContainerKind,
+    run: &mut AnonymousRunState,
     row: &mut u16,
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
@@ -555,22 +635,30 @@ fn collect_table_cells(
         return;
     }
 
+    if display.outside() == DisplayOutside::TableCaption {
+        node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+        run.close();
+        return;
+    }
+
     match display.inside() {
         DisplayInside::TableRowGroup
         | DisplayInside::TableHeaderGroup
-        | DisplayInside::TableFooterGroup
-        | DisplayInside::Contents => {
+        | DisplayInside::TableFooterGroup => {
+            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            run.close();
             let first_row = rows.len();
+            let mut group_run = AnonymousRunState::default();
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
-                doc.nodes[child_id]
-                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 collect_table_cells(
                     doc,
                     child_id,
                     wm,
                     is_fixed,
                     border_collapse,
+                    TableContainerKind::RowGroup,
+                    &mut group_run,
                     row,
                     cursor,
                     cells,
@@ -582,14 +670,37 @@ fn collect_table_cells(
                 );
             }
             doc.nodes[node_id].children = children;
-            if display.inside() != DisplayInside::Contents {
-                for row in &mut rows[first_row..] {
-                    row.group.get_or_insert(node_id);
-                }
+            for row in &mut rows[first_row..] {
+                row.group.get_or_insert(node_id);
             }
+        }
+        DisplayInside::Contents => {
+            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            let children = std::mem::take(&mut doc.nodes[node_id].children);
+            for child_id in children.iter().copied() {
+                collect_table_cells(
+                    doc,
+                    child_id,
+                    wm,
+                    is_fixed,
+                    border_collapse,
+                    parent,
+                    run,
+                    row,
+                    cursor,
+                    cells,
+                    oof_children,
+                    rows,
+                    columns,
+                    first_cell_border,
+                    percent_columns,
+                );
+            }
+            doc.nodes[node_id].children = children;
         }
         DisplayInside::TableRow => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            run.close();
             *row += 1;
             cursor.start_row();
 
@@ -604,6 +715,7 @@ fn collect_table_cells(
                 is_constrained: height.is_some(),
             });
 
+            let mut row_run = AnonymousRunState::default();
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
                 collect_table_cells(
@@ -612,6 +724,8 @@ fn collect_table_cells(
                     wm,
                     is_fixed,
                     border_collapse,
+                    TableContainerKind::Row,
+                    &mut row_run,
                     row,
                     cursor,
                     cells,
@@ -626,6 +740,11 @@ fn collect_table_cells(
         }
         DisplayInside::TableCell => {
             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            run.close_cell();
+            if parent != TableContainerKind::Row && !run.open_anon_row {
+                run.open_anon_row = true;
+                start_anonymous_row(row, cursor, rows);
+            }
             let stylo_style = &node.primary_styles().unwrap();
             let colspan: u16 = node
                 .attr(local_name!("colspan"))
@@ -732,6 +851,8 @@ fn collect_table_cells(
             style.size.width = style_helpers::auto();
             cells.push(TableCell {
                 node_id,
+                anon_children: Vec::new(),
+                span_full_row: false,
                 row: row.saturating_sub(1),
                 column: col,
                 style,
@@ -749,17 +870,58 @@ fn collect_table_cells(
         | DisplayInside::RubyBaseContainer
         | DisplayInside::RubyText
         | DisplayInside::RubyTextContainer
-        | DisplayInside::WebkitBox => {
-            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            // Probably a table caption: ignore
-            // println!(
-            //     "Warning: ignoring non-table typed descendent of table ({:?})",
-            //     display.inside()
-            // );
+        | DisplayInside::WebkitBox
+        | DisplayInside::Table => {
+            // CSS 2.1 §17.2.1: wrap a contiguous run of non-table-internal siblings in a
+            // single anonymous table-cell (and an anonymous table-row when not already
+            // inside a row). Keep construct damage intact so `resolve_layout_children`
+            // builds each wrapped child's own subtree.
+            if let Some(cell_idx) = run.open_anon_cell {
+                cells[cell_idx].anon_children.push(node_id);
+            } else {
+                let span_full_row = if parent != TableContainerKind::Row && !run.open_anon_row {
+                    run.open_anon_row = true;
+                    start_anonymous_row(row, cursor, rows)
+                } else {
+                    false
+                };
+                let col = cursor.next_free();
+                let style = taffy::Style {
+                    display: taffy::Display::Block,
+                    min_size: taffy::Size {
+                        width: if is_fixed {
+                            style_helpers::length(0.0)
+                        } else {
+                            style_helpers::auto()
+                        },
+                        height: style_helpers::auto(),
+                    },
+                    grid_column: taffy::Line {
+                        start: style_helpers::auto(),
+                        end: style_helpers::span(1),
+                    },
+                    grid_row: taffy::Line {
+                        start: style_helpers::line(*row as i16),
+                        end: style_helpers::span(1),
+                    },
+                    ..taffy::Style::DEFAULT
+                };
+                let cell_idx = cells.len();
+                cells.push(TableCell {
+                    node_id,
+                    anon_children: vec![node_id],
+                    span_full_row,
+                    row: row.saturating_sub(1),
+                    column: col,
+                    style,
+                });
+                cursor.place(1, 1);
+                run.open_anon_cell = Some(cell_idx);
+            }
         }
-        DisplayInside::TableColumnGroup | DisplayInside::TableColumn | DisplayInside::Table => {
+        DisplayInside::TableColumnGroup | DisplayInside::TableColumn => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            //Ignore
+            run.close();
         }
         DisplayInside::None => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
@@ -818,8 +980,17 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
-        let node_id = crate::taffy_node_id(self.ctx.cells[usize::from(node_id)].node_id);
-        self.doc.set_unrounded_layout(node_id, layout)
+        let cell = &self.ctx.cells[usize::from(node_id)];
+        if cell.anon_children.is_empty() {
+            let node_id = crate::taffy_node_id(cell.node_id);
+            self.doc.set_unrounded_layout(node_id, layout);
+        } else {
+            for &child_id in &cell.anon_children {
+                let child_layout = self.doc.nodes[child_id].unrounded_layout_mut();
+                child_layout.location.x += layout.location.x;
+                child_layout.location.y += layout.location.y;
+            }
+        }
     }
 
     fn compute_child_layout(
@@ -828,8 +999,111 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
         inputs: taffy::tree::LayoutInput,
     ) -> taffy::LayoutOutput {
         let cell = &self.ctx.cells[usize::from(node_id)];
-        let node_id = crate::taffy_node_id(cell.node_id);
-        self.doc.compute_child_layout(node_id, inputs)
+        if cell.anon_children.is_empty() {
+            let node_id = crate::taffy_node_id(cell.node_id);
+            self.doc.compute_child_layout(node_id, inputs)
+        } else {
+            let mut wrapper = TableAnonCellWrapper {
+                doc: &mut *self.doc,
+                children: &cell.anon_children,
+                style: &cell.style,
+            };
+            taffy::compute_block_layout(&mut wrapper, node_id, inputs, None)
+        }
+    }
+}
+
+/// Virtual block formatting context for an anonymous `table-cell` generated per
+/// CSS 2.1 §17.2.1 around a contiguous run of non-table-internal children.
+struct TableAnonCellWrapper<'a, 'doc> {
+    doc: &'a mut LayoutPassState<'doc>,
+    children: &'a [NodeId],
+    style: &'a taffy::Style<Atom>,
+}
+
+impl taffy::TraversePartialTree for TableAnonCellWrapper<'_, '_> {
+    type ChildIter<'a>
+        = RangeIter
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    fn child_ids(&self, _node_id: taffy::NodeId) -> Self::ChildIter<'_> {
+        RangeIter(0..self.children.len())
+    }
+
+    #[inline(always)]
+    fn child_count(&self, _node_id: taffy::NodeId) -> usize {
+        self.children.len()
+    }
+
+    #[inline(always)]
+    fn get_child_id(&self, _node_id: taffy::NodeId, index: usize) -> taffy::NodeId {
+        index.into()
+    }
+}
+impl taffy::TraverseTree for TableAnonCellWrapper<'_, '_> {}
+
+impl taffy::LayoutPartialTree for TableAnonCellWrapper<'_, '_> {
+    type CoreContainerStyle<'a>
+        = &'a taffy::Style<Atom>
+    where
+        Self: 'a;
+
+    type CustomIdent = Atom;
+
+    fn get_core_container_style(&self, _node_id: taffy::NodeId) -> Self::CoreContainerStyle<'_> {
+        self.style
+    }
+
+    fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
+        resolve_calc_value(calc, parent_size)
+    }
+
+    fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
+        let child_id = crate::taffy_node_id(self.children[usize::from(node_id)]);
+        self.doc.set_unrounded_layout(child_id, layout)
+    }
+
+    fn compute_child_layout(
+        &mut self,
+        node_id: taffy::NodeId,
+        inputs: taffy::tree::LayoutInput,
+    ) -> taffy::LayoutOutput {
+        let child_id = crate::taffy_node_id(self.children[usize::from(node_id)]);
+        self.doc.compute_child_layout(child_id, inputs)
+    }
+}
+
+impl taffy::LayoutBlockContainer for TableAnonCellWrapper<'_, '_> {
+    type BlockContainerStyle<'a>
+        = &'a taffy::Style<Atom>
+    where
+        Self: 'a;
+
+    type BlockItemStyle<'a>
+        = stylo_taffy::TaffyStyloStyle<crate::node::ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_block_container_style(&self, _node_id: taffy::NodeId) -> Self::BlockContainerStyle<'_> {
+        self.style
+    }
+
+    fn get_block_child_style(&self, child_node_id: taffy::NodeId) -> Self::BlockItemStyle<'_> {
+        let child_id = self.children[usize::from(child_node_id)];
+        self.doc.child_layout_style(&self.doc.nodes[child_id])
+    }
+
+    fn compute_block_child_layout(
+        &mut self,
+        node_id: taffy::NodeId,
+        inputs: taffy::tree::LayoutInput,
+        block_ctx: Option<&mut taffy::BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        let child_id = crate::taffy_node_id(self.children[usize::from(node_id)]);
+        self.doc
+            .compute_block_child_layout(child_id, inputs, block_ctx)
     }
 }
 
@@ -858,5 +1132,289 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
         detailed_grid_info: DetailedGridInfo<Atom>,
     ) {
         *self.ctx.computed_grid_info.borrow_mut() = Some(detailed_grid_info);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::SpecialElementData;
+    use crate::{Attribute, BaseDocument, DocumentConfig, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+
+    fn make_test_doc() -> (BaseDocument, NodeId) {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![Attribute {
+                name: qual_name!("style"),
+                value: "margin: 0; width: 800px; height: 600px;".to_string(),
+            }],
+        );
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        (doc, body)
+    }
+
+    fn style_attr(style: &str) -> Attribute {
+        Attribute {
+            name: qual_name!("style"),
+            value: style.to_string(),
+        }
+    }
+
+    #[test]
+    fn table_block_thead_and_tbody_stack_vertically() {
+        let (mut doc, body) = make_test_doc();
+        let (table, thead, tr_head, tbody, tr_body) = {
+            let mut mutator = doc.mutate();
+            let table = mutator.create_element(
+                qual_name!("table", html),
+                vec![style_attr("display: table; width: 280px;")],
+            );
+            let thead = mutator.create_element(
+                qual_name!("thead", html),
+                vec![style_attr("display: block; height: 32px;")],
+            );
+            let tr_head = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: flex; height: 32px;")],
+            );
+            let tbody = mutator.create_element(
+                qual_name!("tbody", html),
+                vec![style_attr("display: block; height: 180px;")],
+            );
+            let tr_body = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: flex; height: 36px;")],
+            );
+            mutator.append_children(thead, &[tr_head]);
+            mutator.append_children(tbody, &[tr_body]);
+            mutator.append_children(table, &[thead, tbody]);
+            mutator.append_children(body, &[table]);
+            (table, thead, tr_head, tbody, tr_body)
+        };
+
+        doc.resolve_at_frame_time();
+
+        let thead_layout = *doc.nodes[thead].final_layout();
+        let tbody_layout = *doc.nodes[tbody].final_layout();
+        let tr_head_layout = *doc.nodes[tr_head].final_layout();
+        let tr_body_layout = *doc.nodes[tr_body].final_layout();
+
+        assert!(
+            thead_layout.size.width >= 270.0,
+            "thead width should span table, got {:?}",
+            thead_layout
+        );
+        assert_eq!(thead_layout.size.height, 32.0);
+        assert!(
+            tbody_layout.size.width >= 270.0,
+            "tbody width should span table, got {:?}",
+            tbody_layout
+        );
+        assert_eq!(tbody_layout.size.height, 180.0);
+        assert!(
+            tbody_layout.location.y >= thead_layout.location.y + 32.0,
+            "tbody should stack below thead: thead={:?}, tbody={:?}",
+            thead_layout,
+            tbody_layout
+        );
+        assert_eq!(
+            tbody_layout.location.x, thead_layout.location.x,
+            "thead and tbody must stack vertically, not side-by-side"
+        );
+        assert!(tr_head_layout.size.width >= 270.0 && tr_head_layout.size.height == 32.0);
+        assert!(tr_body_layout.size.width >= 270.0 && tr_body_layout.size.height == 36.0);
+
+        let SpecialElementData::TableRoot(ctx) = &doc.nodes[table]
+            .data
+            .downcast_element()
+            .unwrap()
+            .special_data
+        else {
+            panic!("table must have TableRoot special data");
+        };
+        assert_eq!(
+            ctx.cells.len(),
+            1,
+            "contiguous non-table children share one anonymous table-cell"
+        );
+    }
+
+    #[test]
+    fn table_row_wraps_contiguous_non_cell_children_in_single_column() {
+        let (mut doc, body) = make_test_doc();
+        let (table, td1, div1, div2, td2) = {
+            let mut mutator = doc.mutate();
+            let table = mutator.create_element(
+                qual_name!("table", html),
+                vec![style_attr(
+                    "display: table; width: 300px; border-collapse: collapse;",
+                )],
+            );
+            let tr = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: table-row;")],
+            );
+            let td1 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr(
+                    "display: table-cell; width: 100px; height: 20px;",
+                )],
+            );
+            let div1 = mutator.create_element(
+                qual_name!("div", html),
+                vec![style_attr("display: block; width: 80px; height: 20px;")],
+            );
+            let div2 = mutator.create_element(
+                qual_name!("div", html),
+                vec![style_attr("display: block; width: 80px; height: 30px;")],
+            );
+            let td2 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr(
+                    "display: table-cell; width: 100px; height: 20px;",
+                )],
+            );
+            mutator.append_children(tr, &[td1, div1, div2, td2]);
+            mutator.append_children(table, &[tr]);
+            mutator.append_children(body, &[table]);
+            (table, td1, div1, div2, td2)
+        };
+
+        doc.resolve_at_frame_time();
+
+        let td1_layout = *doc.nodes[td1].final_layout();
+        let div1_layout = *doc.nodes[div1].final_layout();
+        let div2_layout = *doc.nodes[div2].final_layout();
+        let td2_layout = *doc.nodes[td2].final_layout();
+
+        assert_eq!(div1_layout.location.x, div2_layout.location.x);
+        assert!(div2_layout.location.y >= div1_layout.location.y + 20.0);
+        assert!(div1_layout.location.x >= td1_layout.location.x + td1_layout.size.width);
+        assert!(td2_layout.location.x >= div1_layout.location.x + div1_layout.size.width);
+
+        let SpecialElementData::TableRoot(ctx) = &doc.nodes[table]
+            .data
+            .downcast_element()
+            .unwrap()
+            .special_data
+        else {
+            panic!("table must have TableRoot special data");
+        };
+        assert_eq!(
+            ctx.cells.len(),
+            3,
+            "tr should have 3 cells (td1, anon[div1, div2], td2)"
+        );
+    }
+
+    #[test]
+    fn table_row_group_with_flex_rows_stacks_vertically() {
+        let (mut doc, body) = make_test_doc();
+        let (tr1, td1, tr2, td2) = {
+            let mut mutator = doc.mutate();
+            let table = mutator.create_element(
+                qual_name!("table", html),
+                vec![style_attr(
+                    "display: table; width: 280px; border-collapse: collapse;",
+                )],
+            );
+            let tbody = mutator.create_element(
+                qual_name!("tbody", html),
+                vec![style_attr("display: table-row-group;")],
+            );
+            let tr1 = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: flex; height: 32px;")],
+            );
+            let td1 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: block; padding: 0; width: 40px; height: 32px;")],
+            );
+            let tr2 = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: flex; height: 36px; margin-top: 8px;")],
+            );
+            let td2 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: block; padding: 0; width: 40px; height: 36px;")],
+            );
+            mutator.append_children(tr1, &[td1]);
+            mutator.append_children(tr2, &[td2]);
+            mutator.append_children(tbody, &[tr1, tr2]);
+            mutator.append_children(table, &[tbody]);
+            mutator.append_children(body, &[table]);
+            (tr1, td1, tr2, td2)
+        };
+
+        doc.resolve_at_frame_time();
+
+        let tr1_layout = *doc.nodes[tr1].final_layout();
+        let td1_layout = *doc.nodes[td1].final_layout();
+        let tr2_layout = *doc.nodes[tr2].final_layout();
+        let td2_layout = *doc.nodes[td2].final_layout();
+
+        assert_eq!(tr1_layout.size.width, 280.0);
+        assert_eq!(tr1_layout.size.height, 32.0);
+        assert_eq!(tr2_layout.size.width, 280.0);
+        assert_eq!(tr2_layout.size.height, 36.0);
+        assert!(
+            tr2_layout.location.y >= tr1_layout.location.y + 40.0,
+            "margin-top should be preserved between flex rows: tr1={:?}, tr2={:?}",
+            tr1_layout,
+            tr2_layout
+        );
+        assert_eq!(td1_layout.size.width, 40.0);
+        assert_eq!(td1_layout.size.height, 32.0);
+        assert_eq!(td2_layout.size.width, 40.0);
+        assert_eq!(td2_layout.size.height, 36.0);
+    }
+
+    #[test]
+    fn table_caption_remains_ignored() {
+        let (mut doc, body) = make_test_doc();
+        let (table, caption, thead, tbody) = {
+            let mut mutator = doc.mutate();
+            let table = mutator.create_element(
+                qual_name!("table", html),
+                vec![style_attr("display: table; width: 280px;")],
+            );
+            let caption = mutator.create_element(
+                qual_name!("caption", html),
+                vec![style_attr("display: table-caption; height: 24px;")],
+            );
+            let thead = mutator.create_element(
+                qual_name!("thead", html),
+                vec![style_attr("display: block; height: 32px;")],
+            );
+            let tbody = mutator.create_element(
+                qual_name!("tbody", html),
+                vec![style_attr("display: block; height: 180px;")],
+            );
+            mutator.append_children(table, &[caption, thead, tbody]);
+            mutator.append_children(body, &[table]);
+            (table, caption, thead, tbody)
+        };
+
+        doc.resolve_at_frame_time();
+
+        let layout_children = doc.nodes[table].layout_children.borrow();
+        let list = layout_children
+            .as_deref()
+            .expect("table layout_children must be present");
+        assert!(
+            !list.contains(&caption),
+            "table-caption must remain ignored in this commit"
+        );
+        assert_eq!(list, &[thead, tbody]);
     }
 }
