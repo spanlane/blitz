@@ -18,6 +18,7 @@ use style::values::generics::Optional;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::{
     Atom, computed_values::border_collapse::T as BorderCollapse,
+    computed_values::caption_side::T as CaptionSide,
     computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
 };
 use style_traits::values::specified::AllowedNumericType;
@@ -50,6 +51,8 @@ pub struct TableContext {
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
     pub border_style: Option<ServoArc<Border>>,
     pub border_collapse: BorderCollapse,
+    /// Number of top `table-caption` boxes, which occupy the leading rows of the grid.
+    pub top_caption_count: u16,
     /// Backing storage for `calc()` track sizes synthesised by the table layout code.
     /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
     #[allow(dead_code)]
@@ -78,6 +81,13 @@ pub struct TableCell {
     /// Index of the column the cell originates in
     pub column: u16,
     style: taffy::Style<Atom>,
+}
+
+#[derive(Debug, Clone)]
+struct TableCaption {
+    node_id: NodeId,
+    style: taffy::Style<Atom>,
+    caption_side: CaptionSide,
 }
 
 /// The enclosing table container kind while walking table descendants per CSS 2.1 §17.2.1.
@@ -259,6 +269,7 @@ pub(crate) fn build_table_context(
     table_root_node_id: NodeId,
 ) -> (TableContext, Vec<NodeId>) {
     let mut cells: Vec<TableCell> = Vec::new();
+    let mut captions: Vec<TableCaption> = Vec::new();
     let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
     let mut rows: Vec<TableRow> = Vec::new();
     let mut row = 0u16;
@@ -341,6 +352,7 @@ pub(crate) fn build_table_context(
                 &mut row,
                 &mut cursor,
                 &mut cells,
+                &mut captions,
                 &mut oof_children,
                 &mut rows,
                 &mut column_sizes,
@@ -380,7 +392,10 @@ pub(crate) fn build_table_context(
         column_sizes.pop();
         columns.pop();
     }
-    let num_columns = cursor.num_columns.max(column_sizes.len() as u16);
+    let num_columns = cursor
+        .num_columns
+        .max(column_sizes.len() as u16)
+        .max(u16::from(!captions.is_empty()));
     column_sizes.resize(num_columns as usize, remaining_column);
     if is_fixed {
         // In the fixed table layout algorithm, percentage column widths resolve against
@@ -420,26 +435,80 @@ pub(crate) fn build_table_context(
     }
 
     style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
+
+    // CSS 2.1 §17.4: place `table-caption` boxes in their own grid rows spanning all
+    // columns. `caption-side: top` captions occupy leading rows before table rows (shifting
+    // table cell grid rows down), and `caption-side: bottom` captions occupy trailing rows.
+    let top_caption_count = captions
+        .iter()
+        .filter(|c| c.caption_side == CaptionSide::Top)
+        .count() as u16;
+    let bottom_caption_count = (captions.len() as u16).saturating_sub(top_caption_count);
+    if top_caption_count > 0 {
+        for cell in cells.iter_mut() {
+            if let taffy::GridPlacement::Line(line) = &cell.style.grid_row.start {
+                let shifted = line.as_i16() + top_caption_count as i16;
+                cell.style.grid_row.start = style_helpers::line(shifted);
+            }
+        }
+    }
+    let mut top_caption_row = 0i16;
+    let mut bottom_caption_row = row + top_caption_count;
+    for mut caption in captions {
+        let caption_row = match caption.caption_side {
+            CaptionSide::Top => {
+                top_caption_row += 1;
+                top_caption_row
+            }
+            CaptionSide::Bottom => {
+                bottom_caption_row += 1;
+                bottom_caption_row as i16
+            }
+        };
+        caption.style.grid_row = taffy::Line {
+            start: style_helpers::line(caption_row),
+            end: style_helpers::span(1),
+        };
+        cells.push(TableCell {
+            node_id: caption.node_id,
+            anon_children: Vec::new(),
+            span_full_row: false,
+            // Sentinel indices outside `rows`/`columns` so `draw_table_row_backgrounds`
+            // does not paint row or column backgrounds behind caption boxes.
+            row: u16::MAX,
+            column: u16::MAX,
+            style: caption.style,
+        });
+    }
+
     // A row's `height` is a minimum: the row grows to fit the content of its cells.
     // Excess table height is distributed to unconstrained rows (via the stretching of
     // `auto` tracks) if there are any, and to all rows otherwise. So constrained rows
     // use a `max-content` (rather than `auto`) maximum when there are unconstrained rows.
     let has_unconstrained_rows = rows.iter().any(|row| !row.is_constrained);
-    style.grid_template_rows = rows
-        .iter()
-        .map(|row| {
-            let min = match row.height {
-                Some(height) => style_helpers::length(height),
-                None => style_helpers::auto(),
-            };
-            let max = if row.is_constrained && has_unconstrained_rows {
-                style_helpers::max_content()
-            } else {
-                style_helpers::auto()
-            };
-            style_helpers::minmax(min, max)
-        })
-        .collect();
+    let caption_row_track: TrackSizingFunction =
+        style_helpers::minmax(style_helpers::auto(), style_helpers::max_content());
+    style.grid_template_rows = std::iter::repeat_n(
+        taffy::GridTemplateComponent::Single(caption_row_track),
+        top_caption_count as usize,
+    )
+    .chain(rows.iter().map(|row| {
+        let min = match row.height {
+            Some(height) => style_helpers::length(height),
+            None => style_helpers::auto(),
+        };
+        let max = if row.is_constrained && has_unconstrained_rows {
+            style_helpers::max_content()
+        } else {
+            style_helpers::auto()
+        };
+        style_helpers::minmax(min, max)
+    }))
+    .chain(std::iter::repeat_n(
+        taffy::GridTemplateComponent::Single(caption_row_track),
+        bottom_caption_count as usize,
+    ))
+    .collect();
 
     style.gap = match border_collapse {
         BorderCollapse::Separate => {
@@ -510,6 +579,7 @@ pub(crate) fn build_table_context(
             computed_grid_info: AtomicRefCell::new(None),
             border_collapse,
             border_style: first_cell_border,
+            top_caption_count,
             calc_values,
         },
         layout_children,
@@ -604,6 +674,7 @@ fn collect_table_cells(
     row: &mut u16,
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
+    captions: &mut Vec<TableCaption>,
     oof_children: &mut Vec<(NodeId, taffy::Position)>,
     rows: &mut Vec<TableRow>,
     columns: &mut Vec<TrackSizingFunction>,
@@ -636,8 +707,22 @@ fn collect_table_cells(
     }
 
     if display.outside() == DisplayOutside::TableCaption {
-        node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+        // Keep construct damage intact so `resolve_layout_children` builds the
+        // caption's own subtree (e.g. inline text runs inside `<caption>`).
         run.close();
+        let stylo_style = node.primary_styles().unwrap();
+        let mut style = table_taffy_style(&stylo_style, wm);
+        let caption_side = *stylo_style.get_caption_side();
+        // A caption box spans the full width of the table grid and preserves its margins.
+        style.grid_column = taffy::Line {
+            start: style_helpers::line(1),
+            end: style_helpers::line(-1),
+        };
+        captions.push(TableCaption {
+            node_id,
+            style,
+            caption_side,
+        });
         return;
     }
 
@@ -662,6 +747,7 @@ fn collect_table_cells(
                     row,
                     cursor,
                     cells,
+                    captions,
                     oof_children,
                     rows,
                     columns,
@@ -689,6 +775,7 @@ fn collect_table_cells(
                     row,
                     cursor,
                     cells,
+                    captions,
                     oof_children,
                     rows,
                     columns,
@@ -729,6 +816,7 @@ fn collect_table_cells(
                     row,
                     cursor,
                     cells,
+                    captions,
                     oof_children,
                     rows,
                     columns,
@@ -1380,7 +1468,238 @@ mod tests {
     }
 
     #[test]
-    fn table_caption_remains_ignored() {
+    fn table_caption_top_lays_out_above_rows() {
+        let (mut doc, body) = make_test_doc();
+        let (table, caption, td_head, td_body) = {
+            let mut mutator = doc.mutate();
+            let table = mutator.create_element(
+                qual_name!("table", html),
+                vec![style_attr(
+                    "display: table; width: 300px; border-collapse: collapse;",
+                )],
+            );
+            let caption = mutator.create_element(
+                qual_name!("caption", html),
+                vec![style_attr(
+                    "display: table-caption; height: 24px; margin-bottom: 10px;",
+                )],
+            );
+            let thead = mutator.create_element(
+                qual_name!("thead", html),
+                vec![style_attr("display: table-header-group;")],
+            );
+            let tr_head = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: table-row;")],
+            );
+            let td_head = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 30px;")],
+            );
+            let td_head2 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 30px;")],
+            );
+            let tbody = mutator.create_element(
+                qual_name!("tbody", html),
+                vec![style_attr("display: table-row-group;")],
+            );
+            let tr_body = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: table-row;")],
+            );
+            let td_body = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 40px;")],
+            );
+            let td_body2 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 40px;")],
+            );
+            mutator.append_children(tr_head, &[td_head, td_head2]);
+            mutator.append_children(thead, &[tr_head]);
+            mutator.append_children(tr_body, &[td_body, td_body2]);
+            mutator.append_children(tbody, &[tr_body]);
+            mutator.append_children(table, &[caption, thead, tbody]);
+            mutator.append_children(body, &[table]);
+            (table, caption, td_head, td_body)
+        };
+
+        doc.resolve_at_frame_time();
+
+        let layout_children = doc.nodes[table].layout_children.borrow();
+        let list = layout_children
+            .as_deref()
+            .expect("table layout_children must be present");
+        assert!(
+            list.contains(&caption),
+            "table-caption must be included in table layout_children"
+        );
+
+        let SpecialElementData::TableRoot(ctx) = &doc.nodes[table]
+            .data
+            .downcast_element()
+            .unwrap()
+            .special_data
+        else {
+            panic!("table must have TableRoot special data");
+        };
+        assert_eq!(ctx.top_caption_count, 1);
+
+        let caption_layout = *doc.nodes[caption].final_layout();
+        let td_head_layout = *doc.nodes[td_head].final_layout();
+        let td_body_layout = *doc.nodes[td_body].final_layout();
+
+        assert!(
+            caption_layout.size.width >= 290.0,
+            "top caption should span all table columns, got {:?}",
+            caption_layout
+        );
+        assert_eq!(caption_layout.size.height, 24.0);
+        assert!(
+            caption_layout.location.y + caption_layout.size.height <= td_head_layout.location.y,
+            "top caption must lay out above header row: caption={:?}, td_head={:?}",
+            caption_layout,
+            td_head_layout
+        );
+        assert!(
+            td_head_layout.location.y
+                >= caption_layout.location.y + caption_layout.size.height + 10.0,
+            "top caption margin-bottom should be preserved: caption={:?}, td_head={:?}",
+            caption_layout,
+            td_head_layout
+        );
+        assert!(
+            td_body_layout.location.y >= td_head_layout.location.y + td_head_layout.size.height,
+            "body row should lay out below header row: td_head={:?}, td_body={:?}",
+            td_head_layout,
+            td_body_layout
+        );
+    }
+
+    #[test]
+    fn table_caption_bottom_lays_out_below_last_row() {
+        let (mut doc, body) = make_test_doc();
+        let (table, caption, td_head, td_row1, td_row2) = {
+            let mut mutator = doc.mutate();
+            let table = mutator.create_element(
+                qual_name!("table", html),
+                vec![style_attr(
+                    "display: table; width: 300px; border-collapse: collapse;",
+                )],
+            );
+            // HTML5 places <caption> first in DOM even when styled with `caption-side: bottom`.
+            let caption = mutator.create_element(
+                qual_name!("caption", html),
+                vec![style_attr(
+                    "display: table-caption; caption-side: bottom; height: 24px; margin-top: 16px;",
+                )],
+            );
+            let thead = mutator.create_element(
+                qual_name!("thead", html),
+                vec![style_attr("display: table-header-group;")],
+            );
+            let tr_head = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: table-row;")],
+            );
+            let td_head = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 30px;")],
+            );
+            let td_head2 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 30px;")],
+            );
+            let tbody = mutator.create_element(
+                qual_name!("tbody", html),
+                vec![style_attr("display: table-row-group;")],
+            );
+            let tr1 = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: table-row;")],
+            );
+            let td_row1 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 40px;")],
+            );
+            let td_row1b = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 40px;")],
+            );
+            let tr2 = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: table-row;")],
+            );
+            let td_row2 = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 40px;")],
+            );
+            let td_row2b = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 40px;")],
+            );
+            mutator.append_children(tr_head, &[td_head, td_head2]);
+            mutator.append_children(thead, &[tr_head]);
+            mutator.append_children(tr1, &[td_row1, td_row1b]);
+            mutator.append_children(tr2, &[td_row2, td_row2b]);
+            mutator.append_children(tbody, &[tr1, tr2]);
+            mutator.append_children(table, &[caption, thead, tbody]);
+            mutator.append_children(body, &[table]);
+            (table, caption, td_head, td_row1, td_row2)
+        };
+
+        doc.resolve_at_frame_time();
+
+        let layout_children = doc.nodes[table].layout_children.borrow();
+        let list = layout_children
+            .as_deref()
+            .expect("table layout_children must be present");
+        assert!(
+            list.contains(&caption),
+            "bottom table-caption must be included in table layout_children"
+        );
+
+        let SpecialElementData::TableRoot(ctx) = &doc.nodes[table]
+            .data
+            .downcast_element()
+            .unwrap()
+            .special_data
+        else {
+            panic!("table must have TableRoot special data");
+        };
+        assert_eq!(ctx.top_caption_count, 0);
+
+        let caption_layout = *doc.nodes[caption].final_layout();
+        let td_head_layout = *doc.nodes[td_head].final_layout();
+        let td_row1_layout = *doc.nodes[td_row1].final_layout();
+        let td_row2_layout = *doc.nodes[td_row2].final_layout();
+
+        assert!(
+            caption_layout.size.width >= 290.0,
+            "bottom caption should span all table columns, got {:?}",
+            caption_layout
+        );
+        assert_eq!(caption_layout.size.height, 24.0);
+        assert!(td_row1_layout.location.y >= td_head_layout.location.y + td_head_layout.size.height);
+        assert!(td_row2_layout.location.y >= td_row1_layout.location.y + td_row1_layout.size.height);
+        assert!(
+            caption_layout.location.y >= td_row2_layout.location.y + td_row2_layout.size.height,
+            "bottom caption must lay out below last row: td_row2={:?}, caption={:?}",
+            td_row2_layout,
+            caption_layout
+        );
+        assert!(
+            caption_layout.location.y
+                >= td_row2_layout.location.y + td_row2_layout.size.height + 16.0,
+            "bottom caption margin-top should be preserved: td_row2={:?}, caption={:?}",
+            td_row2_layout,
+            caption_layout
+        );
+    }
+
+    #[test]
+    fn table_caption_with_text_and_anonymous_block_children() {
         let (mut doc, body) = make_test_doc();
         let (table, caption, thead, tbody) = {
             let mut mutator = doc.mutate();
@@ -1390,8 +1709,11 @@ mod tests {
             );
             let caption = mutator.create_element(
                 qual_name!("caption", html),
-                vec![style_attr("display: table-caption; height: 24px;")],
+                vec![style_attr(
+                    "display: table-caption; caption-side: bottom; margin-top: 12px;",
+                )],
             );
+            let caption_text = mutator.create_text_node("A list of your recent invoices.");
             let thead = mutator.create_element(
                 qual_name!("thead", html),
                 vec![style_attr("display: block; height: 32px;")],
@@ -1400,6 +1722,7 @@ mod tests {
                 qual_name!("tbody", html),
                 vec![style_attr("display: block; height: 180px;")],
             );
+            mutator.append_children(caption, &[caption_text]);
             mutator.append_children(table, &[caption, thead, tbody]);
             mutator.append_children(body, &[table]);
             (table, caption, thead, tbody)
@@ -1411,10 +1734,89 @@ mod tests {
         let list = layout_children
             .as_deref()
             .expect("table layout_children must be present");
+        assert!(list.contains(&caption));
+        assert!(list.contains(&thead));
+        assert!(list.contains(&tbody));
+
+        let caption_layout = *doc.nodes[caption].final_layout();
+        let thead_layout = *doc.nodes[thead].final_layout();
+        let tbody_layout = *doc.nodes[tbody].final_layout();
+
         assert!(
-            !list.contains(&caption),
-            "table-caption must remain ignored in this commit"
+            caption_layout.size.width >= 270.0 && caption_layout.size.height > 0.0,
+            "text caption should have non-zero width and height, got {:?}",
+            caption_layout
         );
-        assert_eq!(list, &[thead, tbody]);
+        assert!(
+            tbody_layout.location.y >= thead_layout.location.y + thead_layout.size.height,
+            "anonymous block children should still stack vertically: thead={:?}, tbody={:?}",
+            thead_layout,
+            tbody_layout
+        );
+        assert!(
+            caption_layout.location.y >= tbody_layout.location.y + tbody_layout.size.height + 12.0,
+            "bottom caption should lay out below anonymous block children with margin preserved: tbody={:?}, caption={:?}",
+            tbody_layout,
+            caption_layout
+        );
+    }
+
+    #[test]
+    fn table_caption_inherits_caption_side_bottom_from_table() {
+        let (mut doc, body) = make_test_doc();
+        let (table, caption, td) = {
+            let mut mutator = doc.mutate();
+            let table = mutator.create_element(
+                qual_name!("table", html),
+                vec![style_attr(
+                    "display: table; width: 300px; border-collapse: collapse; caption-side: bottom;",
+                )],
+            );
+            let caption = mutator.create_element(
+                qual_name!("caption", html),
+                vec![style_attr("display: table-caption; height: 20px;")],
+            );
+            let tbody = mutator.create_element(
+                qual_name!("tbody", html),
+                vec![style_attr("display: table-row-group;")],
+            );
+            let tr = mutator.create_element(
+                qual_name!("tr", html),
+                vec![style_attr("display: table-row;")],
+            );
+            let td = mutator.create_element(
+                qual_name!("td", html),
+                vec![style_attr("display: table-cell; height: 30px;")],
+            );
+            mutator.append_children(tr, &[td]);
+            mutator.append_children(tbody, &[tr]);
+            mutator.append_children(table, &[caption, tbody]);
+            mutator.append_children(body, &[table]);
+            (table, caption, td)
+        };
+
+        doc.resolve_at_frame_time();
+
+        let SpecialElementData::TableRoot(ctx) = &doc.nodes[table]
+            .data
+            .downcast_element()
+            .unwrap()
+            .special_data
+        else {
+            panic!("table must have TableRoot special data");
+        };
+        assert_eq!(ctx.top_caption_count, 0);
+
+        let caption_layout = *doc.nodes[caption].final_layout();
+        let td_layout = *doc.nodes[td].final_layout();
+
+        assert!(caption_layout.size.width >= 290.0);
+        assert_eq!(caption_layout.size.height, 20.0);
+        assert!(
+            caption_layout.location.y >= td_layout.location.y + td_layout.size.height,
+            "inherited caption-side: bottom should place caption below row: td={:?}, caption={:?}",
+            td_layout,
+            caption_layout
+        );
     }
 }
