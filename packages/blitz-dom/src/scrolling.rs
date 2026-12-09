@@ -997,6 +997,28 @@ impl BaseDocument {
         }
     }
 
+    /// Whether style or layout needs to be resolved before reading computed
+    /// styles or layout geometry for `node_id` and its ancestor chain.
+    fn needs_layout_resolve_for_node(&self, node_id: NodeId) -> bool {
+        let root = self.root_node();
+        if root.has_dirty_descendants() || root.has_damaged_descendants() {
+            return true;
+        }
+        let mut current = Some(node_id);
+        while let Some(id) = current {
+            let Some(node) = self.nodes.get(id) else {
+                break;
+            };
+            if node.is_element()
+                && (node.primary_styles().is_none() || node.try_layout_data().is_none())
+            {
+                return true;
+            }
+            current = node.parent;
+        }
+        false
+    }
+
     /// Scroll the viewport or ancestor scroll container so that the given element has the requested alignment in each axis.
     pub fn scroll_into_view(
         &mut self,
@@ -1008,6 +1030,29 @@ impl BaseDocument {
         let Some(node) = self.nodes.get(node_id) else {
             return;
         };
+        if !node.flags.is_in_document() {
+            return;
+        }
+
+        // Resolve style and layout before inspecting `position: fixed`, scroll
+        // containers, or box geometry so freshly mounted or mutated subtrees do
+        // not fall back to unstyled defaults and zeroed coordinates.
+        if self.needs_layout_resolve_for_node(node_id) {
+            self.resolve_at_frame_time();
+        }
+
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        // Per W3C CSSOM View §6.1, an element without a layout box (e.g.
+        // `display: none`, `display: contents`, unstyled descendant of
+        // `display: none`, or detached) must not scroll the viewport.
+        if node.primary_styles().is_none()
+            || node.try_layout_data().is_none()
+            || !self.is_valid_scroll_target(ScrollTarget::Node(node_id))
+        {
+            return;
+        }
 
         // If target itself is fixed, halt viewport scrolling per W3C CSSOM View §6.1
         let is_target_fixed = node
@@ -1786,5 +1831,149 @@ mod tests {
             Point { x: 0.0, y: 0.0 }
         );
         assert_eq!(doc.viewport_scroll(), Point { x: 0.0, y: 120.0 });
+    }
+
+    #[test]
+    fn scroll_into_view_freshly_mounted_fixed_dialog_child_preserves_viewport_scroll() {
+        let (mut doc, body) = make_test_doc();
+        let body_spacer = create_styled_div(&mut doc, "width: 100px; height: 2000px;");
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(body, &[body_spacer]);
+        }
+        doc.resolve_at_frame_time();
+
+        assert!(doc.scroll_viewport_by_has_changed(0.0, -500.0));
+        assert_eq!(doc.viewport_scroll(), Point { x: 0.0, y: 500.0 });
+
+        // Mount a `position: fixed` dialog and child without calling `resolve_at_frame_time()`.
+        let fixed_dialog = create_styled_div(
+            &mut doc,
+            "position: fixed; top: 100px; left: 100px; width: 300px; height: 200px;",
+        );
+        let dialog_child = create_styled_div(&mut doc, "width: 100px; height: 40px;");
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(fixed_dialog, &[dialog_child]);
+            mutator.append_children(body, &[fixed_dialog]);
+        }
+        assert!(doc.nodes[fixed_dialog].primary_styles().is_none());
+        assert!(doc.nodes[dialog_child].try_layout_data().is_none());
+
+        doc.scroll_into_view(
+            dialog_child,
+            ScrollBehavior::Instant,
+            ScrollLogicalPosition::Start,
+            ScrollLogicalPosition::Start,
+        );
+        assert_eq!(
+            doc.viewport_scroll(),
+            Point { x: 0.0, y: 500.0 },
+            "freshly mounted fixed-dialog child must not reset viewport scroll"
+        );
+
+        // Freshly mounted `position: fixed` target itself must also preserve viewport scroll.
+        let fixed_target = create_styled_div(
+            &mut doc,
+            "position: fixed; top: 80px; left: 80px; width: 120px; height: 40px;",
+        );
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(body, &[fixed_target]);
+        }
+        assert!(doc.nodes[fixed_target].primary_styles().is_none());
+
+        doc.scroll_into_view(
+            fixed_target,
+            ScrollBehavior::Instant,
+            ScrollLogicalPosition::Start,
+            ScrollLogicalPosition::Start,
+        );
+        assert_eq!(
+            doc.viewport_scroll(),
+            Point { x: 0.0, y: 500.0 },
+            "scroll_into_view on a freshly mounted fixed element must not reset viewport scroll"
+        );
+
+        // Freshly mounted scrollable list inside a fixed dialog scrolls only the list.
+        let fixed_modal = create_styled_div(
+            &mut doc,
+            "position: fixed; top: 100px; left: 100px; width: 300px; height: 200px;",
+        );
+        let list = create_styled_div(
+            &mut doc,
+            "width: 280px; height: 150px; overflow-y: auto; overflow-x: hidden;",
+        );
+        let list_spacer = create_styled_div(&mut doc, "width: 100px; height: 400px;");
+        let list_item = create_styled_div(&mut doc, "width: 100px; height: 40px;");
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(list, &[list_spacer, list_item]);
+            mutator.append_children(fixed_modal, &[list]);
+            mutator.append_children(body, &[fixed_modal]);
+        }
+        assert!(doc.nodes[list_item].primary_styles().is_none());
+
+        doc.scroll_into_view(
+            list_item,
+            ScrollBehavior::Instant,
+            ScrollLogicalPosition::Start,
+            ScrollLogicalPosition::Start,
+        );
+        assert!(
+            doc.nodes[list].scroll_offset().y > 0.0,
+            "expected inner scrollable list inside fixed dialog to scroll"
+        );
+        assert_eq!(
+            doc.viewport_scroll(),
+            Point { x: 0.0, y: 500.0 },
+            "scrolling inner list inside freshly mounted fixed dialog must not scroll viewport"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_boxless_nodes_preserve_viewport_scroll() {
+        let (mut doc, body) = make_test_doc();
+        let body_spacer = create_styled_div(&mut doc, "width: 100px; height: 2000px;");
+        let toggled = create_styled_div(&mut doc, "width: 100px; height: 50px;");
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(body, &[toggled, body_spacer]);
+        }
+        doc.resolve_at_frame_time();
+
+        assert!(doc.scroll_viewport_by_has_changed(0.0, -500.0));
+        assert_eq!(doc.viewport_scroll(), Point { x: 0.0, y: 500.0 });
+
+        let hidden = create_styled_div(&mut doc, "display: none; width: 100px; height: 50px;");
+        let hidden_child = create_styled_div(&mut doc, "width: 100px; height: 40px;");
+        let contents = create_styled_div(&mut doc, "display: contents;");
+        let detached = create_styled_div(&mut doc, "width: 100px; height: 50px;");
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(hidden, &[hidden_child]);
+            mutator.append_children(body, &[hidden, contents]);
+            mutator.set_attribute(toggled, qual_name!("style"), "display: none;");
+        }
+
+        for (label, target) in [
+            ("display: none", hidden),
+            ("display: none descendant", hidden_child),
+            ("display: contents", contents),
+            ("toggled to display: none", toggled),
+            ("detached", detached),
+        ] {
+            doc.scroll_into_view(
+                target,
+                ScrollBehavior::Instant,
+                ScrollLogicalPosition::Start,
+                ScrollLogicalPosition::Start,
+            );
+            assert_eq!(
+                doc.viewport_scroll(),
+                Point { x: 0.0, y: 500.0 },
+                "scroll_into_view on {label} node must preserve viewport scroll"
+            );
+        }
     }
 }
