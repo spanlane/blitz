@@ -12,7 +12,7 @@ use blitz_traits::{
     time::Timestamp,
 };
 use markup5ever::local_name;
-use style::values::computed::{Overflow, TouchAction, UserSelect};
+use style::values::computed::{Overflow, TouchAction};
 use style_dom::ElementState;
 use taffy::AbsoluteAxis;
 
@@ -235,27 +235,12 @@ pub(crate) fn handle_pointermove(
         if dx.abs() > 2.0 || dy.abs() > 2.0 {
             match event.id.kind() {
                 PointerKind::Mouse | PointerKind::Pen => {
-                    if let Some(mousedown_node_id) = doc.mousedown_node_id
-                        && let Some(node) = doc.nodes.get(mousedown_node_id)
+                    if doc
+                        .mousedown_node_id
+                        .and_then(|id| doc.nodes.get(id))
+                        .is_some_and(|node| node.is_user_selectable())
                     {
-                        if let Some(style) = node.primary_styles() {
-                            let user_select = style.clone_user_select();
-                            if user_select == UserSelect::None {
-                                // Do nothing. Continue with rest of function
-                            } else if user_select == UserSelect::Auto {
-                                if let Some(parent) = node.parent {
-                                    let node = &doc.nodes[parent];
-                                    if let Some(style) = node.primary_styles() {
-                                        let user_select = style.clone_user_select();
-                                        if user_select == UserSelect::None {
-                                            // Do nothing. Continue with rest of function
-                                        } else {
-                                            doc.drag_mode = DragMode::Selecting;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        doc.drag_mode = DragMode::Selecting;
                     }
                 }
                 PointerKind::Finger => {

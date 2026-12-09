@@ -66,7 +66,6 @@ use style::selector_parser::{PseudoElement, ServoElementSnapshot};
 use style::servo_arc::Arc as ServoArc;
 use style::stylist::RuleInclusion;
 use style::values::GenericAtomIdent;
-use style::values::computed::UserSelect;
 use style::values::computed::ui::CursorKind;
 use style::{
     device::Device,
@@ -3598,7 +3597,6 @@ impl BaseDocument {
         }
 
         let style = node.primary_styles()?;
-        let user_select = style.clone_user_select();
         let keyword = style.get_cursor().keyword;
 
         // Return cursor from style if it is non-auto
@@ -3627,27 +3625,12 @@ impl BaseDocument {
 
             maybe_node = current.parent.map(|node_id| current.with(node_id));
         }
-        // Return text cursor for text nodes
+        // Return text cursor for text that can be selected
         if self.hover_node_is_text {
-            return Some(match user_select {
-                UserSelect::Text | UserSelect::All | UserSelect::Contain => CursorIcon::Text,
-                UserSelect::Auto => {
-                    // `cursor: auto; user-select: auto` over button text resolves to the
-                    // default arrow cursor rather than an I-beam, matching browsers.
-                    let mut maybe_node = Some(node);
-                    while let Some(node) = maybe_node {
-                        if node
-                            .data
-                            .downcast_element()
-                            .is_some_and(|el| el.is_button())
-                        {
-                            return Some(CursorIcon::Default);
-                        }
-                        maybe_node = node.parent.map(|node_id| node.with(node_id));
-                    }
-                    CursorIcon::Text
-                }
-                UserSelect::None => CursorIcon::Default,
+            return Some(if node.is_user_selectable() {
+                CursorIcon::Text
+            } else {
+                CursorIcon::Default
             });
         }
 
@@ -6552,5 +6535,250 @@ mod focus_visible_tests {
             "unexpected blur/focusout event on Escape: {:?}",
             events.iter().map(|e| e.data.name()).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod user_select_tests {
+    use super::*;
+    use crate::{Attribute, qual_name};
+    use blitz_traits::events::{MouseEventButton, UiEventData};
+    use blitz_traits::shell::ColorScheme;
+
+    fn style_attr(value: &str) -> Attribute {
+        Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        }
+    }
+
+    fn pointer_event(
+        x: f32,
+        y: f32,
+        button: MouseEventButton,
+        buttons: MouseEventButtons,
+    ) -> BlitzPointerEvent {
+        BlitzPointerEvent {
+            id: BlitzPointerId::MOUSE,
+            is_primary: true,
+            coords: PointerCoords {
+                page_x: x,
+                page_y: y,
+                screen_x: x,
+                screen_y: y,
+                client_x: x,
+                client_y: y,
+            },
+            button,
+            buttons,
+            mods: Modifiers::empty(),
+            details: Default::default(),
+            element: Default::default(),
+            active_pointers: Default::default(),
+        }
+    }
+
+    fn make_base_doc() -> (BaseDocument, NodeId) {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![style_attr("margin:0;font-size:20px;line-height:20px")],
+        );
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        (doc, body)
+    }
+
+    /// (a) Text nested 3 levels inside `<label style="user-select: none">`
+    /// yields `CursorIcon::Default` and refuses drag-select.
+    #[test]
+    fn nested_text_inside_user_select_none_label_hides_text_cursor_and_refuses_drag_select() {
+        let (mut doc, body) = make_base_doc();
+        let mut mutator = doc.mutate();
+        let label = mutator.create_element(
+            qual_name!("label", html),
+            vec![style_attr("display:block;user-select:none")],
+        );
+        let div = mutator.create_element(qual_name!("div", html), vec![]);
+        let span = mutator.create_element(qual_name!("span", html), vec![]);
+        let bold = mutator.create_element(qual_name!("b", html), vec![]);
+        let text = mutator.create_text_node("nested label text");
+        mutator.append_children(bold, &[text]);
+        mutator.append_children(span, &[bold]);
+        mutator.append_children(div, &[span]);
+        mutator.append_children(label, &[div]);
+        mutator.append_children(body, &[label]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+
+        assert!(!doc.nodes[bold].is_user_selectable());
+
+        let Some(rect) = doc.get_client_bounding_rect(bold) else {
+            return;
+        };
+        if rect.width <= 10.0 || rect.height <= 0.0 {
+            return;
+        }
+        let start_x = rect.x as f32 + 4.0;
+        let end_x = (rect.x + rect.width) as f32 - 4.0;
+        let y = rect.y as f32 + rect.height as f32 / 2.0;
+
+        doc.set_hover_to(start_x, y);
+        assert!(doc.hover_node_is_text, "expected a text hit inside label");
+        assert_eq!(doc.get_cursor(), Some(CursorIcon::Default));
+
+        {
+            let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(pointer_event(
+                start_x,
+                y,
+                MouseEventButton::Main,
+                MouseEventButtons::Primary,
+            ))));
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerMove(pointer_event(
+                end_x,
+                y,
+                MouseEventButton::Main,
+                MouseEventButtons::Primary,
+            ))));
+        }
+        assert_eq!(doc.drag_mode, DragMode::None);
+        assert!(!doc.has_text_selection());
+    }
+
+    /// (b) Text inside `<div style="user-select: none"><span style="user-select: text">ok</span></div>`
+    /// overrides the non-selectable ancestor and yields `CursorIcon::Text` (and permits drag-select).
+    #[test]
+    fn user_select_text_descendant_overrides_user_select_none_ancestor() {
+        let (mut doc, body) = make_base_doc();
+        let mut mutator = doc.mutate();
+        let div = mutator.create_element(
+            qual_name!("div", html),
+            vec![style_attr("user-select:none")],
+        );
+        let span = mutator.create_element(
+            qual_name!("span", html),
+            vec![style_attr("user-select:text")],
+        );
+        let text = mutator.create_text_node("ok");
+        mutator.append_children(span, &[text]);
+        mutator.append_children(div, &[span]);
+        mutator.append_children(body, &[div]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+
+        assert!(!doc.nodes[div].is_user_selectable());
+        assert!(doc.nodes[span].is_user_selectable());
+
+        let Some(rect) = doc.get_client_bounding_rect(span) else {
+            return;
+        };
+        if rect.width <= 6.0 || rect.height <= 0.0 {
+            return;
+        }
+        let start_x = rect.x as f32 + 2.0;
+        let end_x = (rect.x + rect.width) as f32 - 2.0;
+        let center_x = rect.x as f32 + rect.width as f32 / 2.0;
+        let y = rect.y as f32 + rect.height as f32 / 2.0;
+
+        doc.set_hover_to(center_x, y);
+        assert!(doc.hover_node_is_text, "expected a text hit inside span");
+        assert_eq!(doc.get_cursor(), Some(CursorIcon::Text));
+
+        if end_x - start_x > 2.0 {
+            let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(pointer_event(
+                start_x,
+                y,
+                MouseEventButton::Main,
+                MouseEventButtons::Primary,
+            ))));
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerMove(pointer_event(
+                end_x,
+                y,
+                MouseEventButton::Main,
+                MouseEventButtons::Primary,
+            ))));
+            drop(driver);
+            assert_eq!(doc.drag_mode, DragMode::Selecting);
+        }
+    }
+
+    /// (c) Text inside `<button>` with `user-select: auto` still yields
+    /// `CursorIcon::Default` (preserving `#1796`), while explicit
+    /// `user-select: text` on the button yields `CursorIcon::Text`.
+    #[test]
+    fn button_text_preserves_default_cursor_unless_user_select_text() {
+        let hover_button_cursor = |wrapper_style: Option<&str>, button_style: Option<&str>| {
+            let (mut doc, body) = make_base_doc();
+            let mut mutator = doc.mutate();
+            let button_attrs = button_style
+                .map(|s| vec![style_attr(s)])
+                .unwrap_or_default();
+            let button = mutator.create_element(qual_name!("button", html), button_attrs);
+            let span = mutator.create_element(qual_name!("span", html), vec![]);
+            let text = mutator.create_text_node("Click me");
+            mutator.append_children(span, &[text]);
+            mutator.append_children(button, &[span]);
+            if let Some(style) = wrapper_style {
+                let wrapper = mutator.create_element(
+                    qual_name!("div", html),
+                    vec![style_attr(style)],
+                );
+                mutator.append_children(wrapper, &[button]);
+                mutator.append_children(body, &[wrapper]);
+            } else {
+                mutator.append_children(body, &[button]);
+            }
+            drop(mutator);
+            doc.resolve_at_frame_time();
+
+            let selectable = doc.nodes[span].is_user_selectable();
+            let cursor = doc.get_client_bounding_rect(span).and_then(|rect| {
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    return None;
+                }
+                doc.set_hover_to(
+                    rect.x as f32 + rect.width as f32 / 2.0,
+                    rect.y as f32 + rect.height as f32 / 2.0,
+                );
+                assert!(doc.hover_node_is_text, "expected a text hit inside button");
+                doc.get_cursor()
+            });
+            (selectable, cursor)
+        };
+
+        let (plain_sel, plain_cursor) = hover_button_cursor(None, None);
+        assert!(!plain_sel);
+        if let Some(cursor) = plain_cursor {
+            assert_eq!(cursor, CursorIcon::Default);
+        }
+
+        let (auto_sel, auto_cursor) = hover_button_cursor(None, Some("cursor:auto"));
+        assert!(!auto_sel);
+        if let Some(cursor) = auto_cursor {
+            assert_eq!(cursor, CursorIcon::Default);
+        }
+
+        let (anc_text_sel, anc_text_cursor) =
+            hover_button_cursor(Some("user-select:text"), Some("cursor:auto"));
+        assert!(!anc_text_sel);
+        if let Some(cursor) = anc_text_cursor {
+            assert_eq!(cursor, CursorIcon::Default);
+        }
+
+        let (explicit_sel, explicit_cursor) =
+            hover_button_cursor(None, Some("cursor:auto;user-select:text"));
+        assert!(explicit_sel);
+        if let Some(cursor) = explicit_cursor {
+            assert_eq!(cursor, CursorIcon::Text);
+        }
     }
 }

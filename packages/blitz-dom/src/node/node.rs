@@ -29,6 +29,7 @@ use style::shared_lock::SharedRwLock;
 use style::stylesheets::UrlExtraData;
 use style::values::computed::Display as StyloDisplay;
 use style::values::computed::Rotate;
+use style::values::computed::UserSelect;
 use style::values::generics::transform::{Scale, Translate};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_dom::ElementState;
@@ -1910,6 +1911,33 @@ impl Node {
         };
 
         Some(offset)
+    }
+
+    /// Whether text here can be selected: `user-select` isn't `none` here or on an
+    /// ancestor that `auto` defers to (CSS UI 4 §4.1).
+    ///
+    /// Buttons and button-type inputs with `user-select: auto` resolve as
+    /// non-selectable (matching browsers and `#1796`) unless an explicit
+    /// selectable `user-select` value is set on the button or a descendant.
+    pub fn is_user_selectable(&self) -> bool {
+        let mut maybe_node = Some(self);
+        while let Some(node) = maybe_node {
+            match node.primary_styles().map(|style| style.clone_user_select()) {
+                Some(UserSelect::None) => return false,
+                Some(UserSelect::Text | UserSelect::All | UserSelect::Contain) => return true,
+                Some(UserSelect::Auto) | None => {
+                    if node
+                        .data
+                        .downcast_element()
+                        .is_some_and(|el| el.is_button())
+                    {
+                        return false;
+                    }
+                }
+            }
+            maybe_node = node.parent.map(|id| node.with(id));
+        }
+        true
     }
 
     /// Whether this node is a non-atomic inline element: one that has no layout box of its
