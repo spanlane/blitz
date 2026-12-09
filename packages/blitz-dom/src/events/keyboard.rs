@@ -12,6 +12,7 @@ use blitz_traits::node_id::NodeId;
 use blitz_traits::{
     SmolStr,
     events::{BlitzInputEvent, BlitzKeyEvent, DomEventData},
+    time::Timestamp,
 };
 use keyboard_types::{Key, Modifiers, NamedKey};
 
@@ -27,6 +28,7 @@ pub(crate) fn handle_key_or_input_event(
     doc: &mut BaseDocument,
     target: NodeId,
     event: KeyboardOrTextInputEvent,
+    timestamp: Timestamp,
 ) {
     if let KeyboardOrTextInputEvent::KeyPress(event) = &event {
         if event.is_composing {
@@ -40,9 +42,9 @@ pub(crate) fn handle_key_or_input_event(
         {
             let backwards = event.modifiers.contains(Modifiers::SHIFT);
             if backwards {
-                doc.focus_prev_node();
+                doc.focus_prev_node_at(timestamp);
             } else {
-                doc.focus_next_node();
+                doc.focus_next_node_at(timestamp);
             }
             return;
         }
@@ -110,7 +112,7 @@ pub(crate) fn handle_key_or_input_event(
             };
 
             if let Some(generated_event) = generated_event {
-                doc.apply_generated_text_input_event(node_id, generated_event);
+                doc.apply_generated_text_input_event(node_id, generated_event, timestamp);
             }
             return;
         }
@@ -134,7 +136,7 @@ pub(crate) fn handle_key_or_input_event(
                             doc.last_mousedown_time = None;
                             let click =
                                 doc.nodes[node_id].synthetic_click_event(key_event.modifiers);
-                            doc.queue_ua_event(node_id, click);
+                            doc.queue_ua_event(node_id, click, timestamp);
                             return;
                         }
                     } else if doc.is_enter_non_link_activatable_element(node_id)
@@ -145,7 +147,7 @@ pub(crate) fn handle_key_or_input_event(
                         doc.click_count = 0;
                         doc.last_mousedown_time = None;
                         let click = doc.nodes[node_id].synthetic_click_event(key_event.modifiers);
-                        doc.queue_ua_event(node_id, click);
+                        doc.queue_ua_event(node_id, click, timestamp);
                         return;
                     }
                 }
@@ -170,7 +172,7 @@ pub(crate) fn handle_key_or_input_event(
     }
 
     if let KeyboardOrTextInputEvent::KeyPress(key_event) = &event {
-        handle_keyboard_scroll(doc, key_event);
+        handle_keyboard_scroll(doc, key_event, timestamp);
     }
 }
 
@@ -228,7 +230,7 @@ fn scroll_target_visible_height(doc: &BaseDocument, target: ScrollTarget) -> f64
     }
 }
 
-fn handle_keyboard_scroll(doc: &mut BaseDocument, key_event: &BlitzKeyEvent) {
+fn handle_keyboard_scroll(doc: &mut BaseDocument, key_event: &BlitzKeyEvent, timestamp: Timestamp) {
     if key_event.is_composing || !key_event.state.is_pressed() {
         return;
     }
@@ -292,6 +294,7 @@ fn handle_keyboard_scroll(doc: &mut BaseDocument, key_event: &BlitzKeyEvent) {
             source: ScrollSource::User,
             behavior: ScrollBehavior::Instant,
             interrupt_animation: true,
+            timestamp,
         }),
         ScrollKeyAction::Page(dir_y) => {
             let Some(effective_target) = effective_vertical_scroll_target(doc, start_target, dir_y)
@@ -311,6 +314,7 @@ fn handle_keyboard_scroll(doc: &mut BaseDocument, key_event: &BlitzKeyEvent) {
                 source: ScrollSource::User,
                 behavior: ScrollBehavior::Instant,
                 interrupt_animation: true,
+                timestamp,
             })
         }
         ScrollKeyAction::Edge(to_end) => {
@@ -331,6 +335,7 @@ fn handle_keyboard_scroll(doc: &mut BaseDocument, key_event: &BlitzKeyEvent) {
                 source: ScrollSource::User,
                 behavior: ScrollBehavior::Instant,
                 interrupt_animation: true,
+                timestamp,
             })
         }
     };
@@ -340,7 +345,12 @@ fn handle_keyboard_scroll(doc: &mut BaseDocument, key_event: &BlitzKeyEvent) {
     }
 }
 
-pub(crate) fn handle_keyup_event(doc: &mut BaseDocument, target: NodeId, event: &BlitzKeyEvent) {
+pub(crate) fn handle_keyup_event(
+    doc: &mut BaseDocument,
+    target: NodeId,
+    event: &BlitzKeyEvent,
+    timestamp: Timestamp,
+) {
     if event.is_composing || !matches!(&event.key, Key::Character(s) if s == " ") {
         return;
     }
@@ -355,7 +365,7 @@ pub(crate) fn handle_keyup_event(doc: &mut BaseDocument, target: NodeId, event: 
         doc.click_count = 0;
         doc.last_mousedown_time = None;
         let click = doc.nodes[target].synthetic_click_event(event.modifiers);
-        doc.queue_ua_event(target, click);
+        doc.queue_ua_event(target, click, timestamp);
     }
 }
 
@@ -364,6 +374,7 @@ impl BaseDocument {
         &mut self,
         node_id: NodeId,
         event: GeneratedTextInputEvent,
+        timestamp: Timestamp,
     ) {
         let node = &mut self.nodes[node_id];
         let element_data = node
@@ -376,7 +387,11 @@ impl BaseDocument {
         match event {
             GeneratedTextInputEvent::Input => {
                 let value = input_data.editor.raw_text().to_string();
-                self.queue_ua_event(node_id, DomEventData::Input(BlitzInputEvent { value }));
+                self.queue_ua_event(
+                    node_id,
+                    DomEventData::Input(BlitzInputEvent { value }),
+                    timestamp,
+                );
                 self.shell_provider.request_redraw();
             }
             GeneratedTextInputEvent::Select | GeneratedTextInputEvent::PreEditChange => {
@@ -384,16 +399,20 @@ impl BaseDocument {
             }
             GeneratedTextInputEvent::Submit => {
                 if let Some(value) = input_data.commit_change() {
-                    self.queue_ua_event(node_id, DomEventData::Change(BlitzInputEvent { value }));
+                    self.queue_ua_event(
+                        node_id,
+                        DomEventData::Change(BlitzInputEvent { value }),
+                        timestamp,
+                    );
                 }
-                implicit_form_submission(self, node_id);
+                implicit_form_submission(self, node_id, timestamp);
             }
         }
     }
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
-fn implicit_form_submission(doc: &mut BaseDocument, text_target: NodeId) {
+fn implicit_form_submission(doc: &mut BaseDocument, text_target: NodeId, timestamp: Timestamp) {
     let Some(&form_owner_id) = doc.controls_to_form.get(&text_target) else {
         return;
     };
@@ -413,7 +432,7 @@ fn implicit_form_submission(doc: &mut BaseDocument, text_target: NodeId) {
             doc.click_count = 0;
             doc.last_mousedown_time = None;
             let click = doc.nodes[btn_id].synthetic_click_event(Modifiers::empty());
-            doc.queue_ua_event(btn_id, click);
+            doc.queue_ua_event(btn_id, click, timestamp);
         }
         return;
     }

@@ -9,7 +9,7 @@ use crate::mutation_writer::DioxusState;
 use crate::qual_name;
 use blitz_dom::{
     Attribute, BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig, EventDriver,
-    EventHandler, Node,
+    EventHandler, Node, ns,
 };
 use blitz_traits::events::{DomEvent, DomEventData, EventState, UiEvent};
 use blitz_traits::net::{Entry, EntryValue};
@@ -111,23 +111,23 @@ impl DioxusDocument {
 
         // Create the html element
         let mut mutr = doc.mutate();
-        let html_element_id = mutr.create_element(qual_name("html", None), vec![]);
+        let html_element_id = mutr.create_element(qual_name("html", ns!(html)), vec![]);
         mutr.append_children(mutr.doc.root_node().id, &[html_element_id]);
 
         // Create the body element
-        let head_element_id = mutr.create_element(qual_name("head", None), vec![]);
+        let head_element_id = mutr.create_element(qual_name("head", ns!(html)), vec![]);
         mutr.append_children(html_element_id, &[head_element_id]);
 
         // Create the body element
-        let body_element_id = mutr.create_element(qual_name("body", None), vec![]);
+        let body_element_id = mutr.create_element(qual_name("body", ns!(html)), vec![]);
         mutr.append_children(html_element_id, &[body_element_id]);
 
         // Create another virtual element to hold the root <div id="main"></div> under the html element
         let main_attr = blitz_dom::Attribute {
-            name: qual_name("id", None),
+            name: qual_name("id", ns!()),
             value: "main".to_string(),
         };
-        let main_element_id = mutr.create_element(qual_name("main", None), vec![main_attr]);
+        let main_element_id = mutr.create_element(qual_name("main", ns!(html)), vec![main_attr]);
         mutr.append_children(body_element_id, &[main_element_id]);
 
         drop(mutr);
@@ -169,12 +169,12 @@ impl DioxusDocument {
         let attributes = attributes
             .iter()
             .map(|(name, value)| Attribute {
-                name: qual_name(name, None),
+                name: qual_name(name, ns!()),
                 value: value.clone(),
             })
             .collect();
 
-        let new_elem_id = mutr.create_element(qual_name(name, None), attributes);
+        let new_elem_id = mutr.create_element(qual_name(name, ns!(html)), attributes);
         mutr.append_children(self.head_element_id, &[new_elem_id]);
         if let Some(contents) = contents {
             let text_node_id = mutr.create_text_node(contents);
@@ -366,7 +366,9 @@ impl EventHandler for DioxusEventHandler<'_> {
                 Some(wrap_event_data(NativeTouchData(tevent.clone())))
             }
 
-            DomEventData::Scroll(sevent) => Some(wrap_event_data(NativeScrollData(sevent.clone()))),
+            DomEventData::Scroll(sevent) | DomEventData::ScrollEnd(sevent) => {
+                Some(wrap_event_data(NativeScrollData(sevent.clone())))
+            }
             DomEventData::Wheel(wevent) => Some(wrap_event_data(NativeWheelData(wevent.clone()))),
             DomEventData::Resize(revent) => Some(wrap_event_data(NativeResizeData(*revent))),
 
@@ -797,7 +799,7 @@ mod tests {
         let mut doc = DioxusDocument::new(VirtualDom::new(app), config);
         doc.initial_build();
         poll_until_idle(&mut doc);
-        doc.inner.borrow_mut().resolve(0.0);
+        doc.inner.borrow_mut().resolve_at_frame_time();
 
         assert!(doc.inner.borrow().get_focussed_node_id().is_some());
         assert!(shell_provider.0.load(Ordering::SeqCst));
@@ -1228,7 +1230,7 @@ mod tests {
             .children[0];
 
         // Settle initial style at t=0.0
-        doc.inner.borrow_mut().resolve(0.0);
+        doc.inner.borrow_mut().resolve_at_frame_time();
         doc.flush_animation_events();
         assert!(log.0.borrow().is_empty());
 
@@ -1239,12 +1241,14 @@ mod tests {
             .set_style_property(div_id, "opacity", "0");
 
         // Resolve at t=0.0: transition begins
-        doc.inner.borrow_mut().resolve(0.0);
+        doc.inner.borrow_mut().resolve_at_frame_time();
         doc.flush_animation_events();
         assert!(log.0.borrow().is_empty());
 
         // Resolve at t=0.1: transition finishes
-        doc.inner.borrow_mut().resolve(0.1);
+        doc.inner.borrow_mut().resolve_frame(
+            blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.1)),
+        );
         doc.flush_animation_events();
 
         // Verify ontransitionend callback received "opacity"
@@ -1368,22 +1372,22 @@ mod tests {
         let mut doc = DioxusDocument::new(vdom, config);
         doc.initial_build();
         poll_until_idle(&mut doc);
-        doc.inner.borrow_mut().resolve(0.0);
+        doc.inner.borrow_mut().resolve_at_frame_time();
 
         let primary = MouseEventButtons::Primary;
-        doc.handle_ui_event(UiEvent::PointerDown(pointer_evt(20.0, 20.0, primary)));
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerDown(
+            pointer_evt(20.0, 20.0, primary),
+        )));
         // Drag well outside the 80x40 slider into the second div at (150, 80)
-        doc.handle_ui_event(UiEvent::PointerMove(pointer_evt(150.0, 80.0, primary)));
-        doc.handle_ui_event(UiEvent::PointerUp(pointer_evt(
-            150.0,
-            80.0,
-            MouseEventButtons::None,
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerMove(
+            pointer_evt(150.0, 80.0, primary),
+        )));
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerUp(
+            pointer_evt(150.0, 80.0, MouseEventButtons::None),
         )));
         // Subsequent uncaptured move over the second div routes to `other_move`
-        doc.handle_ui_event(UiEvent::PointerMove(pointer_evt(
-            150.0,
-            80.0,
-            MouseEventButtons::None,
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerMove(
+            pointer_evt(150.0, 80.0, MouseEventButtons::None),
         )));
 
         let handle = state.slider_handle.borrow().clone().unwrap();
@@ -1455,7 +1459,7 @@ mod tests {
             },
         );
         doc.initial_build();
-        doc.inner.borrow_mut().resolve(0.0);
+        doc.inner.borrow_mut().resolve_at_frame_time();
 
         let target_mounted = state.target.borrow().clone().unwrap();
         let target_id = target_mounted.downcast::<NodeHandle>().unwrap().node_id();
@@ -1485,10 +1489,10 @@ mod tests {
             element: Point::default(),
             active_pointers: Default::default(),
         };
-        doc.handle_ui_event(UiEvent::PointerDown(ptr.clone()));
-        doc.handle_ui_event(UiEvent::PointerUp(ptr));
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerDown(ptr.clone())));
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerUp(ptr)));
         poll_until_idle(&mut doc);
-        doc.inner.borrow_mut().resolve(0.0);
+        doc.inner.borrow_mut().resolve_at_frame_time();
 
         assert_eq!(doc.inner.borrow().get_focussed_node_id(), Some(target_id));
         assert!(!doc.inner.borrow().is_focus_visible(target_id));
@@ -1552,7 +1556,7 @@ mod tests {
             },
         );
         doc.initial_build();
-        doc.inner.borrow_mut().resolve(0.0);
+        doc.inner.borrow_mut().resolve_at_frame_time();
 
         let first_mounted = state.first.borrow().clone().unwrap();
         let second_mounted = state.second.borrow().clone().unwrap();
@@ -1577,8 +1581,8 @@ mod tests {
             element: Point::default(),
             active_pointers: Default::default(),
         };
-        doc.handle_ui_event(UiEvent::PointerDown(ptr.clone()));
-        doc.handle_ui_event(UiEvent::PointerUp(ptr));
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerDown(ptr.clone())));
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerUp(ptr)));
         poll_until_idle(&mut doc);
         assert_eq!(
             doc.inner.borrow().get_focussed_node_id(),
@@ -1586,7 +1590,7 @@ mod tests {
         );
         assert!(!doc.inner.borrow().is_focus_visible(first_handle.node_id()));
 
-        doc.handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
+        doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::KeyDown(BlitzKeyEvent {
             key: Key::Named(NamedKey::ArrowRight),
             code: Code::ArrowRight,
             modifiers: Modifiers::empty(),
@@ -1595,7 +1599,7 @@ mod tests {
             is_composing: false,
             state: KeyState::Pressed,
             text: None,
-        }));
+        })));
         poll_until_idle(&mut doc);
         assert_eq!(
             doc.inner.borrow().get_focussed_node_id(),
@@ -1682,8 +1686,8 @@ mod tests {
                 element: Point::default(),
                 active_pointers: Default::default(),
             };
-            doc.handle_ui_event(UiEvent::PointerDown(ptr.clone()));
-            doc.handle_ui_event(UiEvent::PointerUp(ptr));
+            doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerDown(ptr.clone())));
+            doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerUp(ptr)));
             poll_until_idle(doc);
         }
 
@@ -1732,7 +1736,7 @@ mod tests {
                 },
             );
             doc.initial_build();
-            doc.inner.borrow_mut().resolve(0.0);
+            doc.inner.borrow_mut().resolve_at_frame_time();
 
             let btn = state.button_node.borrow().clone().unwrap();
             click_node(&mut doc, &btn);
@@ -1792,7 +1796,7 @@ mod tests {
                 },
             );
             doc.initial_build();
-            doc.inner.borrow_mut().resolve(0.0);
+            doc.inner.borrow_mut().resolve_at_frame_time();
 
             let input = state.input_node.borrow().clone().unwrap();
             click_node(&mut doc, &input);
@@ -1808,7 +1812,7 @@ mod tests {
                 text: None,
             };
 
-            doc.handle_ui_event(UiEvent::KeyDown(enter_event.clone()));
+            doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::KeyDown(enter_event.clone())));
             poll_until_idle(&mut doc);
             assert_eq!(
                 *state.submissions.borrow(),
@@ -1820,7 +1824,7 @@ mod tests {
             );
 
             state.prevent_default.set(false);
-            doc.handle_ui_event(UiEvent::KeyDown(enter_event));
+            doc.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::KeyDown(enter_event)));
             poll_until_idle(&mut doc);
             assert_eq!(state.submissions.borrow().len(), 2);
             assert_eq!(

@@ -1,6 +1,7 @@
 use blitz_traits::{
     events::{BlitzWheelEvent, BlitzWheelPhase, BlitzWheelSource},
     node_id::NodeId,
+    time::Timestamp,
 };
 use web_time::{Duration, Instant};
 
@@ -304,6 +305,7 @@ fn scroll_latched(
     scroll_x: f64,
     scroll_y: f64,
     is_wheel: bool,
+    timestamp: Timestamp,
 ) -> bool {
     let hover = doc.get_hover_node_id();
     let cx = event.client_x();
@@ -343,22 +345,29 @@ fn scroll_latched(
 
     match (target_x, target_y) {
         (Some(tx), Some(ty)) if tx == ty => {
-            doc.scroll_target_by(tx, scroll_x, scroll_y, ScrollOverflow::Clamp)
+            doc.scroll_target_by(tx, scroll_x, scroll_y, ScrollOverflow::Clamp, timestamp)
         }
         (tx, ty) => {
             let mut changed = false;
             if let Some(tx) = tx {
-                changed |= doc.scroll_target_by(tx, scroll_x, 0.0, ScrollOverflow::Clamp);
+                changed |=
+                    doc.scroll_target_by(tx, scroll_x, 0.0, ScrollOverflow::Clamp, timestamp);
             }
             if let Some(ty) = ty {
-                changed |= doc.scroll_target_by(ty, 0.0, scroll_y, ScrollOverflow::Clamp);
+                changed |=
+                    doc.scroll_target_by(ty, 0.0, scroll_y, ScrollOverflow::Clamp, timestamp);
             }
             changed
         }
     }
 }
 
-pub(crate) fn handle_wheel(doc: &mut BaseDocument, _: NodeId, event: BlitzWheelEvent) {
+pub(crate) fn handle_wheel(
+    doc: &mut BaseDocument,
+    _: NodeId,
+    event: BlitzWheelEvent,
+    timestamp: Timestamp,
+) {
     if event.mods.contains(keyboard_types::Modifiers::CONTROL) {
         return;
     }
@@ -378,17 +387,18 @@ pub(crate) fn handle_wheel(doc: &mut BaseDocument, _: NodeId, event: BlitzWheelE
     }
 
     let has_changed = match mode {
-        LatchMode::Ungestured => doc.scroll_chain_by(doc.get_hover_node_id(), scroll_x, scroll_y),
+        LatchMode::Ungestured => {
+            doc.scroll_chain_by(doc.get_hover_node_id(), scroll_x, scroll_y, timestamp)
+        }
         LatchMode::Gesture { ends } => {
-            let changed = scroll_latched(doc, &event, scroll_x, scroll_y, false);
+            let changed = scroll_latched(doc, &event, scroll_x, scroll_y, false, timestamp);
             if ends {
                 doc.wheel_gesture.clear_target_latch();
             }
             changed
         }
-        LatchMode::Wheel => scroll_latched(doc, &event, scroll_x, scroll_y, true),
+        LatchMode::Wheel => scroll_latched(doc, &event, scroll_x, scroll_y, true, timestamp),
     };
-
     if has_changed {
         doc.shell_provider.request_redraw();
     }

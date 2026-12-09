@@ -1,8 +1,9 @@
 //! Scrolling: user-initiated (interactive) and programmatic scrolling of nodes and the
 //! viewport, and the scroll animations (smooth scrolls and flings) which drive them.
 
-use blitz_traits::events::{BlitzScrollEvent, DomEventData};
+use blitz_traits::events::{BlitzScrollEvent, DomEvent, DomEventData, EventDispatchSource};
 use blitz_traits::node_id::NodeId;
+use blitz_traits::time::Timestamp;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::values::computed::Overflow;
 use style::values::specified::box_::DisplayInside;
@@ -121,6 +122,9 @@ pub(crate) struct ScrollRequest {
     /// Whether to abort a smooth scroll in progress. Set for user-initiated scrolls, so that
     /// an animation does not fight the user's input for the rest of its duration.
     pub(crate) interrupt_animation: bool,
+    /// Timestamp for any `scroll` event produced by this scroll (the causing UI event's
+    /// timestamp for input-driven scrolls, or `frame_time()` for programmatic/embedder scrolls).
+    pub(crate) timestamp: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -297,7 +301,10 @@ impl BaseDocument {
             return end != current;
         }
 
-        let has_changed = self.write_scroll_offset(target, end);
+        let has_changed = self.write_scroll_offset(target, end, request.timestamp);
+        if has_changed && self.tracks_scroll_end(request.source) {
+            self.track_scroll(target);
+        }
 
         // Transfer the delta the target could not consume to the next scroller in the chain.
         if request.overflow == ScrollOverflow::Chain {
@@ -438,7 +445,12 @@ impl BaseDocument {
 
     /// Write a scroll target's offset (which must already be clamped to its scrollable
     /// range), dispatching a `scroll` event and returning whether the offset changed.
-    pub(crate) fn write_scroll_offset(&mut self, target: ScrollTarget, offset: Point<f64>) -> bool {
+    pub(crate) fn write_scroll_offset(
+        &mut self,
+        target: ScrollTarget,
+        offset: Point<f64>,
+        timestamp: Timestamp,
+    ) -> bool {
         match self.canonical_scroll_target(target) {
             ScrollTarget::Viewport => {
                 let initial = self.viewport_scroll();
@@ -447,19 +459,10 @@ impl BaseDocument {
                     return false;
                 }
 
-                if let Some(root) = self.try_root_element() {
-                    let root_id = root.id;
-                    let layout = *root.final_layout();
-                    let scale = self.viewport.scale() as f64;
-                    let event = BlitzScrollEvent {
-                        scroll_top: offset.y,
-                        scroll_left: offset.x,
-                        scroll_width: layout.size.width.max(root.scroll_width()) as i32,
-                        scroll_height: layout.size.height.max(root.scroll_height()) as i32,
-                        client_width: (self.viewport.window_size.0 as f64 / scale) as i32,
-                        client_height: (self.viewport.window_size.1 as f64 / scale) as i32,
-                    };
-                    self.queue_ua_event(root_id, DomEventData::Scroll(event));
+                if let Some(root_id) = self.try_root_element().map(|root| root.id)
+                    && let Some(event) = self.viewport_scroll_event_data()
+                {
+                    self.queue_ua_event(root_id, DomEventData::Scroll(event), timestamp);
                 }
 
                 self.shell_provider.request_redraw();
@@ -476,25 +479,98 @@ impl BaseDocument {
                     return false;
                 }
 
-                let scroll_width = node.scroll_width();
-                let scroll_height = node.scroll_height();
-                let layout = *node.final_layout();
                 self.nodes.bump_geometry_generation();
-                let event = BlitzScrollEvent {
-                    scroll_top: offset.y,
-                    scroll_left: offset.x,
-                    scroll_width: scroll_width as i32,
-                    scroll_height: scroll_height as i32,
-                    client_width: layout.size.width as i32,
-                    client_height: layout.size.height as i32,
-                };
-                self.queue_ua_event(node_id, DomEventData::Scroll(event));
+                let event = self.nodes[node_id].scroll_event_data();
+                self.queue_ua_event(node_id, DomEventData::Scroll(event), timestamp);
 
                 self.show_scrollbars(node_id);
                 self.shell_provider.request_redraw();
                 true
             }
         }
+    }
+
+    /// The data of a `scroll` or `scrollend` event for the viewport
+    pub(crate) fn viewport_scroll_event_data(&self) -> Option<BlitzScrollEvent> {
+        let root = self.try_root_element()?;
+        let offset = self.viewport_scroll();
+        let layout = *root.final_layout();
+        let scale = self.viewport.scale() as f64;
+        Some(BlitzScrollEvent {
+            scroll_top: offset.y,
+            scroll_left: offset.x,
+            scroll_width: layout.size.width.max(root.scroll_width()) as i32,
+            scroll_height: layout.size.height.max(root.scroll_height()) as i32,
+            client_width: (self.viewport.window_size.0 as f64 / scale) as i32,
+            client_height: (self.viewport.window_size.1 as f64 / scale) as i32,
+        })
+    }
+
+    /// Whether a scroll from `source` is followed by a `scrollend` event. Programmatic
+    /// scrolls and flings end when they settle; other user scrolls are not tracked yet.
+    fn tracks_scroll_end(&self, source: ScrollSource) -> bool {
+        source == ScrollSource::Programmatic
+            || matches!(self.scroll_animation, ScrollAnimationState::Fling(_))
+    }
+
+    /// Record that a scroller moved, so that it gets a `scrollend` event once it settles
+    fn track_scroll(&mut self, target: ScrollTarget) {
+        let target = self.canonical_scroll_target(target);
+        if !self.active_scroll_nodes.contains(&target) {
+            self.active_scroll_nodes.push(target);
+        }
+    }
+
+    /// Queue a `scrollend` event for each scroller which moved and which no scroll
+    /// animation is still moving.
+    pub(crate) fn queue_scrollend_events(&mut self) {
+        if self.active_scroll_nodes.is_empty() {
+            return;
+        }
+        let animating = match &self.scroll_animation {
+            ScrollAnimationState::Fling(_) => return,
+            ScrollAnimationState::ScrollTo(state) => {
+                Some(self.canonical_scroll_target(state.target))
+            }
+            ScrollAnimationState::None => None,
+        };
+        // Taken and put back to reuse the allocation
+        let mut active = std::mem::take(&mut self.active_scroll_nodes);
+        active.retain(|&target| {
+            if Some(target) == animating {
+                return true;
+            }
+            self.queue_scrollend_event(target);
+            false
+        });
+        self.active_scroll_nodes = active;
+    }
+
+    fn queue_scrollend_event(&mut self, target: ScrollTarget) {
+        // Scrollers removed since they moved are pruned here, rather than on removal
+        let event_target = match target {
+            ScrollTarget::Viewport => self.root_node().id,
+            ScrollTarget::Node(node_id) => match self.nodes.get(node_id) {
+                Some(node) if node.is_element() && node.flags.is_in_document() => node_id,
+                _ => return,
+            },
+        };
+        let data = match target {
+            ScrollTarget::Viewport => match self.viewport_scroll_event_data() {
+                Some(data) => data,
+                None => return,
+            },
+            ScrollTarget::Node(node_id) => self.nodes[node_id].scroll_event_data(),
+        };
+        let mut event = DomEvent::new(
+            event_target,
+            DomEventData::ScrollEnd(data),
+            EventDispatchSource::UserAgent,
+            self.frame_time(),
+        );
+        // A viewport `scrollend` targets the document and bubbles to the window
+        event.bubbles = target == ScrollTarget::Viewport;
+        self.queue_event(event);
     }
 
     pub fn scroll_node_by(&mut self, node_id: NodeId, x: f64, y: f64) {
@@ -514,6 +590,7 @@ impl BaseDocument {
             source: ScrollSource::User,
             behavior: ScrollBehavior::Instant,
             interrupt_animation: false,
+            timestamp: self.frame_time(),
         })
     }
 
@@ -530,6 +607,7 @@ impl BaseDocument {
             source: ScrollSource::User,
             behavior: ScrollBehavior::Instant,
             interrupt_animation: false,
+            timestamp: self.frame_time(),
         })
     }
 
@@ -539,6 +617,7 @@ impl BaseDocument {
         scroll_x: f64,
         scroll_y: f64,
         overflow: ScrollOverflow,
+        timestamp: Timestamp,
     ) -> bool {
         self.scroll(ScrollRequest {
             target,
@@ -552,6 +631,7 @@ impl BaseDocument {
             // A user-initiated scroll aborts any smooth scroll in progress, so that the
             // two do not fight over the scroll offset for the rest of the animation.
             interrupt_animation: true,
+            timestamp,
         })
     }
 
@@ -560,12 +640,14 @@ impl BaseDocument {
         anchor_node_id: Option<NodeId>,
         scroll_x: f64,
         scroll_y: f64,
+        timestamp: Timestamp,
     ) -> bool {
         self.scroll_target_by(
             anchor_node_id.map_or(ScrollTarget::Viewport, ScrollTarget::Node),
             scroll_x,
             scroll_y,
             ScrollOverflow::Chain,
+            timestamp,
         )
     }
 
@@ -858,6 +940,7 @@ impl BaseDocument {
             source: ScrollSource::Programmatic,
             behavior,
             interrupt_animation: true,
+            timestamp: self.frame_time(),
         });
     }
 
@@ -1090,7 +1173,7 @@ impl BaseDocument {
             // positioned against the viewport and does not scroll with it (W3C
             // CSSOM View §6.1; matches `paint_tree::hoisted_child_position`). A
             // fixed box contained by a transformed ancestor scrolls with it.
-            if self.nodes[current_id].taffy_position() == taffy::Position::Fixed
+            if self.nodes[current_id].position() == Position::Fixed
                 && (self.nodes[parent_id].containing_block().is_none()
                     || Some(parent_id) == root_id)
             {
@@ -1270,7 +1353,7 @@ impl BaseDocument {
                 let dx = fling_state.x_velocity * time_diff_ms;
                 let dy = fling_state.y_velocity * time_diff_ms;
 
-                self.scroll_chain_by(Some(fling_state.target), dx, dy);
+                self.scroll_chain_by(Some(fling_state.target), dx, dy, self.frame_time());
                 if fling_state.x_velocity.abs() < 0.1 && fling_state.y_velocity.abs() < 0.1 {
                     self.scroll_animation = ScrollAnimationState::None;
                 }
@@ -1286,7 +1369,9 @@ impl BaseDocument {
                     x: scroll_to.start.x + (scroll_to.end.x - scroll_to.start.x) * eased,
                     y: scroll_to.start.y + (scroll_to.end.y - scroll_to.start.y) * eased,
                 };
-                self.write_scroll_offset(scroll_to.target, target);
+                if self.write_scroll_offset(scroll_to.target, target, self.frame_time()) {
+                    self.track_scroll(scroll_to.target);
+                }
 
                 if progress >= 1.0 {
                     self.scroll_animation = ScrollAnimationState::None;
@@ -1358,7 +1443,7 @@ mod tests {
             mutator.append_children(body, &[container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         doc.scroll_into_view(
             child,
@@ -1397,7 +1482,7 @@ mod tests {
             mutator.append_children(body, &[body_spacer, fixed_container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         doc.scroll_into_view(
             child,
@@ -1428,7 +1513,7 @@ mod tests {
             mutator.append_children(body, &[body_spacer, fixed_child]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         doc.scroll_into_view(
             fixed_child,
@@ -1461,7 +1546,7 @@ mod tests {
             mutator.append_children(body, &[container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         doc.scroll_into_view(
             child,
@@ -1499,7 +1584,7 @@ mod tests {
             mutator.append_children(body, &[spacer, child]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         doc.scroll_into_view(
             child,
@@ -1527,7 +1612,7 @@ mod tests {
             let mut mutator = doc.mutate();
             mutator.append_children(body, &[spacer]);
         }
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         // Scroll viewport down before locking body overflow.
         assert!(doc.scroll_viewport_by_has_changed(0.0, -250.0));
@@ -1542,7 +1627,7 @@ mod tests {
                 "margin: 0; width: 800px; height: 600px; overflow: hidden;",
             );
         }
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         // Existing scroll offset must be preserved across resolve/clamp_viewport_scroll.
         assert_eq!(
@@ -1560,7 +1645,7 @@ mod tests {
         assert_eq!(doc.viewport_scroll(), Point { x: 0.0, y: 250.0 });
         assert!(!doc.scroll_viewport_by_has_changed(0.0, 100.0));
         assert_eq!(doc.viewport_scroll(), Point { x: 0.0, y: 250.0 });
-        assert!(!doc.scroll_chain_by(Some(spacer), 0.0, -100.0));
+        assert!(!doc.scroll_chain_by(Some(spacer), 0.0, -100.0, Timestamp::ZERO));
         assert_eq!(doc.viewport_scroll(), Point { x: 0.0, y: 250.0 });
 
         // Programmatic scrollTo on the root element still works for overflow: hidden.
@@ -1578,7 +1663,7 @@ mod tests {
             let mut mutator = doc.mutate();
             mutator.append_children(body, &[spacer]);
         }
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         // Scroll down while visible.
         assert!(doc.scroll_viewport_by_has_changed(0.0, -180.0));
@@ -1594,7 +1679,7 @@ mod tests {
                 "margin: 0; width: 800px; overflow: auto;",
             );
         }
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         assert_eq!(doc.viewport_scroll(), Point { x: 0.0, y: 180.0 });
         assert!(!doc.viewport_can_scroll(Point { x: 0.0, y: 50.0 }));
@@ -1608,7 +1693,7 @@ mod tests {
             let mut mutator = doc.mutate();
             mutator.set_attribute(html, qual_name!("style"), "overflow: clip;");
         }
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         assert_eq!(doc.viewport_scroll(), Point { x: 0.0, y: 180.0 });
         assert!(!doc.viewport_can_scroll(Point { x: 0.0, y: 50.0 }));
@@ -1640,7 +1725,7 @@ mod tests {
             mutator.append_children(scroller, &[scroller_content, fixed_modal]);
             mutator.append_children(body, &[scroller, page_spacer]);
         }
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         // Wheel target resolution from inside the fixed modal must skip the DOM ancestor
         // scroller and chain to the viewport.
@@ -1650,7 +1735,7 @@ mod tests {
         );
 
         // Scrolling from modal_child must scroll the viewport, NOT the DOM ancestor scroller.
-        assert!(doc.scroll_chain_by(Some(modal_child), 0.0, -120.0));
+        assert!(doc.scroll_chain_by(Some(modal_child), 0.0, -120.0, Timestamp::ZERO));
         assert_eq!(
             *doc.nodes[scroller].scroll_offset(),
             Point { x: 0.0, y: 0.0 },
@@ -1671,8 +1756,8 @@ mod tests {
                 "margin: 0; width: 800px; height: 600px; overflow: hidden;",
             );
         }
-        doc.resolve(0.0);
-        assert!(!doc.scroll_chain_by(Some(modal_child), 0.0, -100.0));
+        doc.resolve_at_frame_time();
+        assert!(!doc.scroll_chain_by(Some(modal_child), 0.0, -100.0, Timestamp::ZERO));
         assert_eq!(
             *doc.nodes[scroller].scroll_offset(),
             Point { x: 0.0, y: 0.0 }

@@ -108,7 +108,7 @@ impl PaintScene for RecordingScene {
         &'s mut self,
         _font: &'a FontData,
         font_size: f32,
-        _hint: bool,
+        _hint: anyrender::GlyphPixelSnap,
         _normalized_coords: &'a [anyrender::NormalizedCoord],
         _embolden: kurbo::Vec2,
         _style: impl Into<StyleRef<'a>>,
@@ -761,7 +761,7 @@ fn test_task13_ac2_container_clipping_nests_draw_image() {
 
     let config = create_test_doc_config(font_ctx);
     let mut doc = HtmlDocument::from_html(html, config);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let mut scene = RecordingScene::default();
     paint_scene(&mut scene, &mut doc, 1.0, 800, 600, 0, 0);
@@ -849,7 +849,7 @@ fn test_task13_ac2_unclipped_container_does_not_push_clip_layer() {
 
     let config = create_test_doc_config(font_ctx);
     let mut doc = HtmlDocument::from_html(html, config);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let mut scene = RecordingScene::default();
     paint_scene(&mut scene, &mut doc, 1.0, 800, 600, 0, 0);

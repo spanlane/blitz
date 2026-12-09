@@ -2,13 +2,14 @@
 //! ancestor (including `tabindex="-1"` elements), and clears focus when there is
 //! none. Mice move focus on pointerdown, fingers on a tap.
 
-use blitz_test_harness::{Harness, HarnessOptions};
+use blitz_test_harness::{Harness, HarnessOptions, mouse_pointer_event};
+use blitz_traits::events::{UiEvent, UiEventData};
 
 fn harness() -> Harness {
     Harness::from_html_with(
         r##"<html><body style="margin:0">
             <input id="text" type="text" style="display:block; width:100px; height:20px;">
-            <button id="button" style="display:block; width:100px; height:20px;"><span id="label">Go</span></button>
+            <button id="button" type="button" style="display:block; width:100px; height:20px;"><span id="label">Go</span></button>
             <div id="roving" tabindex="-1" style="width:100px; height:20px;"><span id="item">Item</span></div>
             <div id="plain" style="width:100px; height:20px;">Plain</div>
             <a id="link" href="#plain" style="display:block; width:100px; height:20px;">Link</a>
@@ -29,6 +30,29 @@ fn clicking_a_button_focuses_it() {
     harness.click("#text");
     harness.click("#label");
     assert_eq!(harness.focused(), Some(harness.node("#button")));
+}
+
+#[test]
+fn clicking_an_already_focused_button_keeps_focus_without_blur() {
+    let mut harness = harness();
+    let button = harness.node("#button");
+    assert!(harness.doc.set_focus_to(button));
+    assert_eq!(harness.focused(), Some(button));
+
+    let (x, y) = harness.center_of("#button");
+    let events = harness.dispatch_recorded([
+        UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(x, y))),
+        UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(x, y))),
+    ]);
+
+    assert_eq!(harness.focused(), Some(button));
+    assert!(events.iter().any(|name| name == "click"));
+    assert!(
+        !events
+            .iter()
+            .any(|name| matches!(name.as_str(), "blur" | "focusout" | "focus" | "focusin")),
+        "clicking an already-focused button should not emit focus/blur events, got {events:?}"
+    );
 }
 
 #[test]

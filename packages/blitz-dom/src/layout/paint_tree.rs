@@ -40,7 +40,7 @@ pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: Nod
     // positioned against the viewport and does not scroll with it: cancel the
     // scroll the walk below (or the stacking-context root itself) applies.
     // A fixed box contained by a transformed ancestor scrolls with it.
-    if child.taffy_position() == taffy::Position::Fixed
+    if child.position() == Position::Fixed
         && let Some(cb) = current.and_then(|id| tree.get(id))
         && cb.is_root_element()
     {
@@ -610,7 +610,7 @@ mod tests {
             mutator.append_children(body, &[container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         let paint_children = doc.nodes[container].paint_children.borrow();
         let list = paint_children
@@ -638,7 +638,7 @@ mod tests {
             mutator.append_children(body, &[container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         let paint_children = doc.nodes[container].paint_children.borrow();
         let list = paint_children
@@ -665,7 +665,7 @@ mod tests {
             mutator.append_children(body, &[container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         let paint_children = doc.nodes[container].paint_children.borrow();
         let list = paint_children
@@ -704,7 +704,7 @@ mod tests {
             mutator.append_children(body, &[container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         // Verify individual paint orders
         assert_eq!(
@@ -776,7 +776,7 @@ mod tests {
             mutator.append_children(body, &[flex_container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         assert_eq!(node_to_paint_order(&doc.nodes[item_order_1], true), (2, 1));
         assert_eq!(node_to_paint_order(&doc.nodes[item_order_2], true), (2, 2));
@@ -825,7 +825,7 @@ mod tests {
             mutator.append_children(body, &[container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         // Verify z-index semantics
         assert_eq!(doc.nodes[static_z10].z_index(), 10);
@@ -878,7 +878,7 @@ mod tests {
             mutator.append_children(body, &[container]);
         }
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         assert_eq!(doc.nodes[hoisted_child].effective_z_index(false), 8);
         assert!(doc.nodes[hoisted_child].is_stacking_context_root(false));

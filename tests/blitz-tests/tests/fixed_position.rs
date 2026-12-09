@@ -60,7 +60,6 @@ fn an_absolute_box_is_hit_where_the_page_moved_it() {
     assert_eq!(harness.hit(30.0, 20.0).map(|hit| hit.node_id), Some(node));
     assert_ne!(harness.hit(30.0, 320.0).map(|hit| hit.node_id), Some(node));
 }
-
 /// The client bounding rect of a fixed box is viewport-relative and stays put
 /// under scroll, satisfying CSSOM View §4.1.
 #[test]

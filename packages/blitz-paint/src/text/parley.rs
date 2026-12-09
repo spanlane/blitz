@@ -1,4 +1,4 @@
-use anyrender::{AntiAliasing, PaintScene};
+use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
 use kurbo::{Affine, Rect};
@@ -448,7 +448,11 @@ fn draw_glyph_run_hybrid(
                 scene.draw_glyphs(
                     font,
                     font_size,
-                    !FONT_EMBOLDEN_ENABLED,
+                    if FONT_EMBOLDEN_ENABLED {
+                GlyphPixelSnap::Baseline
+            } else {
+                GlyphPixelSnap::Hinted
+            },
                     normalized_coords,
                     embolden,
                     Fill::NonZero,
@@ -496,7 +500,11 @@ fn draw_glyph_run_hybrid(
         scene.draw_glyphs(
             font,
             font_size,
-            !FONT_EMBOLDEN_ENABLED,
+            if FONT_EMBOLDEN_ENABLED {
+                GlyphPixelSnap::Baseline
+            } else {
+                GlyphPixelSnap::Hinted
+            },
             normalized_coords,
             embolden,
             Fill::NonZero,
@@ -540,7 +548,11 @@ pub(crate) fn draw_glyph_run(
     scene.draw_glyphs(
         run.font(),
         font_size,
-        !FONT_EMBOLDEN_ENABLED,
+        if FONT_EMBOLDEN_ENABLED {
+            GlyphPixelSnap::Baseline
+        } else {
+            GlyphPixelSnap::Hinted
+        },
         normalized_coords,
         embolden,
         Fill::NonZero,
@@ -690,7 +702,7 @@ mod tests {
             &'s mut self,
             _: &'a peniko::FontData,
             _: f32,
-            _: bool,
+            _: GlyphPixelSnap,
             _: &'a [anyrender::NormalizedCoord],
             _: kurbo::Vec2,
             _: impl Into<peniko::StyleRef<'a>>,
@@ -718,7 +730,7 @@ mod tests {
 
     #[test]
     fn synthetic_italic_glyph_transform_skews_forward() {
-        let font_data = include_bytes!("../../blitz-dom/assets/moz-bullet-font.otf");
+        let font_data = include_bytes!("../../../blitz-dom/assets/moz-bullet-font.otf");
         let mut font_ctx = blitz_dom::build_single_font_ctx(font_data);
         let mut layout_ctx = LayoutContext::new();
         let mut builder = layout_ctx.ranged_builder(&mut font_ctx, "\u{2022}", 1.0, true);

@@ -89,7 +89,7 @@ impl PaintScene for RecordingScene {
         &'s mut self,
         _font: &'a FontData,
         font_size: f32,
-        _hint: bool,
+        _hint: anyrender::GlyphPixelSnap,
         _normalized_coords: &'a [anyrender::NormalizedCoord],
         embolden: kurbo::Vec2,
         _style: impl Into<StyleRef<'a>>,

@@ -468,7 +468,7 @@ mod tests {
         mutator.append_children(root_id, &[html]);
         drop(mutator);
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
         assert!(doc.set_focus_to(button));
         assert_eq!(doc.focus_node_id, Some(button));
 
@@ -485,7 +485,7 @@ mod tests {
         // When container becomes visibility: hidden, button is omitted from nodes and focus is MAX
         doc.mutate()
             .set_attribute(container, qual_name!("class"), "hidden");
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         let tree_update_hidden = doc.build_accessibility_tree();
         assert_eq!(tree_update_hidden.focus, NodeId(u64::MAX));
@@ -499,7 +499,7 @@ mod tests {
         // When container becomes display: none, button is also omitted from nodes and focus is MAX
         doc.mutate()
             .set_attribute(container, qual_name!("class"), "none");
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         let tree_update_none = doc.build_accessibility_tree();
         assert_eq!(tree_update_none.focus, NodeId(u64::MAX));
@@ -532,13 +532,13 @@ mod tests {
         mutator.append_children(root_id, &[html]);
         drop(mutator);
 
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
         assert!(doc.set_focus_to(button));
         assert_eq!(doc.focus_node_id, Some(button));
 
         // Removing the container should clear focus on BaseDocument via clear_interaction_state_for_removed_node
         doc.mutate().remove_and_drop_node(container);
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         assert_eq!(doc.focus_node_id, None);
 

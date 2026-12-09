@@ -64,12 +64,14 @@ impl BaseDocument {
 
     pub(crate) fn queue_submit_form(&mut self, form_id: NodeId, submitter_id: Option<NodeId>) {
         let entries = construct_entry_list(self, form_id, submitter_id.unwrap_or(form_id));
+        let timestamp = self.frame_time();
         self.queue_ua_event(
             form_id,
             DomEventData::Submit(BlitzSubmitEvent {
                 submitter: submitter_id,
                 entries,
             }),
+            timestamp,
         );
     }
 

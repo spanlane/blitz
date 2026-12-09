@@ -110,7 +110,7 @@ impl PaintScene for RecordingScene {
         &'s mut self,
         _font: &'a FontData,
         font_size: f32,
-        _hint: bool,
+        _hint: anyrender::GlyphPixelSnap,
         _normalized_coords: &'a [anyrender::NormalizedCoord],
         _embolden: kurbo::Vec2,
         _style: impl Into<StyleRef<'a>>,
@@ -232,7 +232,7 @@ fn test_ac1_underline_spans_across_emoji_run() {
 
     let config = create_test_doc_config(font_ctx);
     let mut doc = HtmlDocument::from_html(html, config);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let target_id = doc.get_element_by_id("target").expect("Target node exists");
     let target_node = doc.get_node(target_id).expect("Node exists");
@@ -368,7 +368,7 @@ fn test_ac1_line_through_and_overline_span_across_emoji_run() {
 
     let config = create_test_doc_config(font_ctx);
     let mut doc = HtmlDocument::from_html(html, config);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let target_id = doc.get_element_by_id("target").expect("Target node exists");
     let target_node = doc.get_node(target_id).expect("Node exists");
@@ -495,7 +495,7 @@ fn test_ac2_inline_background_covers_emoji_bounds() {
 
     let config = create_test_doc_config(font_ctx);
     let mut doc = HtmlDocument::from_html(html, config);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let root_id = doc.get_element_by_id("root").expect("Root node exists");
     let root_node = doc.get_node(root_id).expect("Root node exists");
@@ -619,7 +619,7 @@ fn test_ac3_text_selection_covers_emoji_cluster_bounds() {
 
     let config = create_test_doc_config(font_ctx);
     let mut doc = HtmlDocument::from_html(&html, config);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let target_id = doc.get_element_by_id("target").expect("Target node exists");
     let target_node = doc.get_node(target_id).expect("Node exists");
@@ -766,7 +766,7 @@ fn test_ac3_multiple_consecutive_emojis_selection() {
 
     let config = create_test_doc_config(font_ctx);
     let mut doc = HtmlDocument::from_html(&html, config);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let target_id = doc.get_element_by_id("target").expect("Target node exists");
     let target_node = doc.get_node(target_id).expect("Node exists");

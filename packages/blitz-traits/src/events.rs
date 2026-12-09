@@ -10,6 +10,7 @@ use smol_str::SmolStr;
 
 use crate::NodeId;
 use crate::net::FormData;
+use crate::time::Timestamp;
 
 mod datatransfer;
 pub use datatransfer::*;
@@ -62,8 +63,30 @@ impl EventState {
 }
 
 #[derive(Debug, Clone)]
+pub struct UiEvent {
+    pub timestamp: Timestamp,
+    pub data: UiEventData,
+}
+
+impl UiEvent {
+    pub fn new(data: UiEventData, timestamp: Timestamp) -> Self {
+        Self { timestamp, data }
+    }
+
+    /// Construct a [`UiEvent`] at [`Timestamp::ZERO`], for callers and tests that do not
+    /// track an embedder clock.
+    pub fn untimed(data: UiEventData) -> Self {
+        Self::new(data, Timestamp::ZERO)
+    }
+
+    pub fn discriminant(&self) -> u8 {
+        self.data.discriminant()
+    }
+}
+
+#[derive(Debug, Clone)]
 #[repr(u8)]
-pub enum UiEvent {
+pub enum UiEventData {
     PointerMove(BlitzPointerEvent),
     PointerUp(BlitzPointerEvent),
     PointerDown(BlitzPointerEvent),
@@ -83,7 +106,7 @@ pub enum UiEvent {
     /// A drag has been dropped on the document
     Drop(BlitzDragEvent),
 }
-impl UiEvent {
+impl UiEventData {
     pub fn discriminant(&self) -> u8 {
         // SAFETY: Because `Self` is marked `repr(u8)`, its layout is a `repr(C)` `union`
         // between `repr(C)` structs, each of which has the `u8` discriminant as its first
@@ -116,6 +139,7 @@ impl EventDispatchSource {
 #[derive(Debug, Clone)]
 pub struct DomEvent {
     pub target: NodeId,
+    pub timestamp: Timestamp,
     /// Where the event was dispatched from
     pub source: EventDispatchSource,
     /// Which is true if the event bubbles up through the DOM tree.
@@ -128,9 +152,15 @@ pub struct DomEvent {
 }
 
 impl DomEvent {
-    pub fn new(target: NodeId, data: DomEventData, source: EventDispatchSource) -> Self {
+    pub fn new(
+        target: NodeId,
+        data: DomEventData,
+        source: EventDispatchSource,
+        timestamp: Timestamp,
+    ) -> Self {
         Self {
             target,
+            timestamp,
             source,
             bubbles: data.bubbles(),
             cancelable: data.cancelable(),
@@ -178,6 +208,7 @@ pub enum DomEventKind {
     TouchCancel,
 
     Scroll,
+    ScrollEnd,
     Wheel,
     Resize,
 
@@ -253,6 +284,7 @@ impl FromStr for DomEventKind {
             "touchcancel" => Ok(Self::TouchCancel),
 
             "scroll" => Ok(Self::Scroll),
+            "scrollend" => Ok(Self::ScrollEnd),
             "wheel" => Ok(Self::Wheel),
             "resize" => Ok(Self::Resize),
 
@@ -322,6 +354,7 @@ pub enum DomEventData {
     TouchCancel(BlitzPointerEvent),
 
     Scroll(BlitzScrollEvent),
+    ScrollEnd(BlitzScrollEvent),
     Wheel(BlitzWheelEvent),
     Resize(BlitzResizeEvent),
 
@@ -401,6 +434,7 @@ impl DomEventData {
             Self::TouchCancel { .. } => "touchcancel",
 
             Self::Scroll { .. } => "scroll",
+            Self::ScrollEnd { .. } => "scrollend",
             Self::Wheel { .. } => "wheel",
             Self::Resize { .. } => "resize",
 
@@ -471,6 +505,7 @@ impl DomEventData {
             Self::TouchCancel { .. } => DomEventKind::TouchCancel,
 
             Self::Scroll { .. } => DomEventKind::Scroll,
+            Self::ScrollEnd { .. } => DomEventKind::ScrollEnd,
             Self::Wheel { .. } => DomEventKind::Wheel,
             Self::Resize { .. } => DomEventKind::Resize,
 
@@ -541,6 +576,7 @@ impl DomEventData {
             Self::TouchCancel { .. } => false,
 
             Self::Scroll { .. } => false,
+            Self::ScrollEnd { .. } => false,
             Self::Wheel { .. } => true,
             Self::Resize { .. } => false,
 
@@ -610,6 +646,7 @@ impl DomEventData {
             Self::TouchCancel { .. } => true,
 
             Self::Scroll { .. } => false,
+            Self::ScrollEnd { .. } => false,
             Self::Wheel { .. } => true,
             Self::Resize { .. } => false,
 

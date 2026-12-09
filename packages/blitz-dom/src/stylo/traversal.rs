@@ -128,7 +128,11 @@ impl crate::document::BaseDocument {
                 continue;
             }
 
-            self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            // Finished `animation-fill-mode: forwards` animations stay in the set
+            // but their values no longer change, so they don't need restyling.
+            if set.needs_animation_ticks() {
+                self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            }
 
             let pseudo = match &key.pseudo_element {
                 Some(p) => SmolStr::new(p.to_css_string()),
@@ -559,7 +563,7 @@ impl crate::document::BaseDocument {
             guards,
             visited_styles_enabled: false,
             animations: self.animations.clone(),
-            current_time_for_animations: 0.0,
+            current_time_for_animations: self.animation_time(),
             snapshot_map: &self.snapshots,
             registered_speculative_painters: &RegisteredPaintersImpl,
         };
