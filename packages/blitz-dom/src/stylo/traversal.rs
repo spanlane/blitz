@@ -4,7 +4,11 @@ use blitz_traits::node_id::NodeId;
 use std::sync::Mutex;
 
 use crate::StyleThreading;
+#[cfg(feature = "svg")]
+use crate::layout::damage::CONSTRUCT_BOX;
 use crate::node::Node;
+#[cfg(feature = "svg")]
+use markup5ever::{local_name, ns};
 use style::global_style_data::STYLE_THREAD_POOL;
 use style::properties::ComputedValues;
 use style::selector_parser::RestyleDamage;
@@ -100,6 +104,12 @@ impl crate::document::BaseDocument {
                 // last visible layout that have lost their styles or been removed.
                 for node_id in traverser.newly_hidden_nodes.into_inner().unwrap() {
                     self.clear_subtree_hoisted_children(node_id);
+                }
+                #[cfg(feature = "svg")]
+                for svg_root_id in traverser.damaged_svg_roots.into_inner().unwrap() {
+                    if let Some(node) = self.nodes.get_mut(svg_root_id) {
+                        node.insert_damage(CONSTRUCT_BOX);
+                    }
                 }
             }
         }
@@ -204,6 +214,12 @@ impl crate::document::BaseDocument {
                     std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
                 for node_id in traverser.newly_hidden_nodes.into_inner().unwrap() {
                     self.clear_subtree_hoisted_children(node_id);
+                }
+                #[cfg(feature = "svg")]
+                for svg_root_id in traverser.damaged_svg_roots.into_inner().unwrap() {
+                    if let Some(node) = self.nodes.get_mut(svg_root_id) {
+                        node.insert_damage(CONSTRUCT_BOX);
+                    }
                 }
             }
         }
@@ -332,6 +348,8 @@ pub struct RecalcStyle<'a> {
     /// because their style changed during this traversal.
     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
     newly_hidden_nodes: Mutex<Vec<NodeId>>,
+    #[cfg(feature = "svg")]
+    damaged_svg_roots: Mutex<Vec<NodeId>>,
 }
 
 impl<'a> RecalcStyle<'a> {
@@ -340,6 +358,8 @@ impl<'a> RecalcStyle<'a> {
             context,
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
             newly_hidden_nodes: Mutex::new(Vec::new()),
+            #[cfg(feature = "svg")]
+            damaged_svg_roots: Mutex::new(Vec::new()),
         }
     }
 }
@@ -357,7 +377,23 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             let mut data = unsafe { el.ensure_data() };
             let was_displayed =
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
+            #[cfg(feature = "svg")]
+            let svg_prev_style = el
+                .0
+                .element_data()
+                .is_some_and(|e| e.name.ns == ns!(svg))
+                .then(|| data.styles.get_primary().cloned())
+                .flatten();
             recalc_style_at(self, context, el, &mut data, note_child);
+
+            #[cfg(feature = "svg")]
+            if let (Some(old_style), Some(new_style)) =
+                (svg_prev_style, data.styles.get_primary())
+                && svg_paint_or_color_changed(&old_style, new_style)
+                && let Some(svg_root_id) = outermost_svg_ancestor(el.0)
+            {
+                self.damaged_svg_roots.lock().unwrap().push(svg_root_id);
+            }
 
             if was_displayed && data.styles.is_display_none() {
                 self.newly_hidden_nodes.lock().unwrap().push(el.id);
@@ -530,4 +566,36 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
             &el.background_images,
         ) || out_of_sync(&style.get_svg().mask_image.0, &el.mask_images)
     })
+}
+
+#[cfg(feature = "svg")]
+fn svg_paint_or_color_changed(old: &ComputedValues, new: &ComputedValues) -> bool {
+    if std::ptr::eq(old, new) {
+        return false;
+    }
+    let old_text = old.get_inherited_text();
+    let new_text = new.get_inherited_text();
+    if !std::ptr::eq(old_text, new_text) && old_text.color != new_text.color {
+        return true;
+    }
+    let old_svg = old.get_inherited_svg();
+    let new_svg = new.get_inherited_svg();
+    !std::ptr::eq(old_svg, new_svg)
+        && (old_svg.fill != new_svg.fill || old_svg.stroke != new_svg.stroke)
+}
+
+#[cfg(feature = "svg")]
+fn outermost_svg_ancestor(node: &Node) -> Option<NodeId> {
+    let tree = node.tree();
+    let mut outermost = None;
+    let mut current = Some(node);
+    while let Some(n) = current {
+        if n.element_data()
+            .is_some_and(|el| el.name.ns == ns!(svg) && el.name.local == local_name!("svg"))
+        {
+            outermost = Some(n.id);
+        }
+        current = n.parent.map(|parent_id| &tree[parent_id]);
+    }
+    outermost
 }

@@ -2,6 +2,9 @@
 
 use html_escape::{encode_quoted_attribute_to_string, encode_text_to_string};
 use markup5ever::{Namespace, QualName, local_name, ns};
+use style::color::AbsoluteColor;
+use style::properties::ComputedValues;
+use style::values::computed::svg::SVGPaintKind;
 use style_traits::values::ToCss;
 use stylo_taffy::CopyStyleGetters;
 
@@ -168,16 +171,63 @@ impl Node {
         output
     }
 
+    /// The computed `fill` and `stroke` of an SVG element as legacy sRGB presentation
+    /// attributes for `usvg`. Paint servers (`url(...)`) and context values are left out
+    /// so the authored attribute stays in place.
+    fn svg_paint_attrs(
+        &self,
+        style: &ComputedValues,
+        current_color: &AbsoluteColor,
+    ) -> Vec<(&'static str, String)> {
+        let Some(el) = self.data.downcast_element() else {
+            return Vec::new();
+        };
+        if el.name.ns != ns!(svg) {
+            return Vec::new();
+        }
+        // On SMIL animation elements `fill` is the animation fill mode (`freeze`/`remove`),
+        // not a paint attribute.
+        let skip_fill = matches!(
+            el.name.local.as_ref(),
+            "animate" | "animateMotion" | "animateTransform" | "set"
+        );
+        let svg = style.get_inherited_svg();
+        [
+            (!skip_fill).then_some(("fill", &svg.fill)),
+            Some(("stroke", &svg.stroke)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, paint)| {
+            let value = match &paint.kind {
+                SVGPaintKind::None => "none".to_owned(),
+                SVGPaintKind::Color(color) => color
+                    .resolve_to_absolute(current_color)
+                    .into_srgb_legacy()
+                    .to_css_string(),
+                _ => return None,
+            };
+            Some((name, value))
+        })
+        .collect()
+    }
+
     fn write_outer_html_in_style(&self, writer: &mut String, opts: SerializeOpts, nesting: usize) {
         const INDENT: &str = "  ";
         let style = opts.style;
         let has_children = !self.children.is_empty();
-        let current_color = opts
-            .resolve_current_color
-            .then(|| self.primary_styles())
-            .flatten()
-            .map(|style| style.clone_color())
-            .map(|color| color.into_srgb_legacy().to_css_string());
+        let (current_color, paint_attrs) = if opts.resolve_current_color {
+            if let Some(style) = self.primary_styles() {
+                let color = style.clone_color();
+                let current_color = color.into_srgb_legacy().to_css_string();
+                let paint_attrs = self.svg_paint_attrs(&style, &color);
+                (Some(current_color), paint_attrs)
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
 
         match &self.data {
             NodeData::Document(_) => {}
@@ -251,6 +301,13 @@ impl Node {
                     {
                         continue;
                     }
+                    if attr.name.ns == ns!()
+                        && paint_attrs
+                            .iter()
+                            .any(|(name, _)| &*attr.name.local == *name)
+                    {
+                        continue;
+                    }
                     writer.push(' ');
                     if opts.xml_namespaces {
                         if !write_xml_attr_name(&attr.name, &mut declared_prefixes, writer) {
@@ -280,6 +337,13 @@ impl Node {
                         }
                         writer.push_str("background-color:initial!important");
                     }
+                    writer.push('"');
+                }
+                for (name, value) in &paint_attrs {
+                    writer.push(' ');
+                    writer.push_str(name);
+                    writer.push_str("=\"");
+                    encode_quoted_attribute_to_string(value, writer);
                     writer.push('"');
                 }
                 if opts.skip_root_background
@@ -320,12 +384,72 @@ impl Node {
 
 #[cfg(all(test, feature = "svg"))]
 mod tests {
+    use blitz_traits::node_id::NodeId;
     use markup5ever::{LocalName, Namespace, Prefix, QualName, local_name, ns};
 
     use crate::{Attribute, BaseDocument, DocumentConfig, ElementData, NodeData};
 
     fn qual_name(prefix: Option<&str>, ns: Namespace, local: &str) -> QualName {
         QualName::new(prefix.map(Prefix::from), ns, LocalName::from(local))
+    }
+
+    fn attr(name: &str, value: &str) -> Attribute {
+        Attribute {
+            name: qual_name(None, ns!(), name),
+            value: value.into(),
+        }
+    }
+
+    fn doc_with_author_css(css: &str) -> (BaseDocument, NodeId, NodeId) {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(blitz_traits::shell::Viewport::new(
+                200,
+                200,
+                1.0,
+                blitz_traits::shell::ColorScheme::Light,
+            )),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name(None, ns!(html), "html"), vec![]);
+        let head = mutator.create_element(qual_name(None, ns!(html), "head"), vec![]);
+        let style = mutator.create_element(qual_name(None, ns!(html), "style"), vec![]);
+        let css_text = mutator.create_text_node(css);
+        let body = mutator.create_element(qual_name(None, ns!(html), "body"), vec![]);
+        mutator.append_children(style, &[css_text]);
+        mutator.append_children(head, &[style]);
+        mutator.append_children(html, &[head, body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        doc.upsert_stylesheet_for_node(style);
+        (doc, html, body)
+    }
+
+    fn first_fill_paint(group: &usvg::Group) -> Option<usvg::Paint> {
+        group.children().iter().find_map(|node| match node {
+            usvg::Node::Group(child) => first_fill_paint(child),
+            usvg::Node::Path(path) => Some(path.fill()?.paint().clone()),
+            _ => None,
+        })
+    }
+
+    fn first_fill_rgb(group: &usvg::Group) -> Option<(u8, u8, u8)> {
+        match first_fill_paint(group)? {
+            usvg::Paint::Color(c) => Some((c.red, c.green, c.blue)),
+            _ => None,
+        }
+    }
+
+    fn first_stroke_rgb(group: &usvg::Group) -> Option<(u8, u8, u8)> {
+        group.children().iter().find_map(|node| match node {
+            usvg::Node::Group(child) => first_stroke_rgb(child),
+            usvg::Node::Path(path) => match path.stroke()?.paint() {
+                usvg::Paint::Color(c) => Some((c.red, c.green, c.blue)),
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     #[test]
@@ -485,5 +609,277 @@ mod tests {
                 "expected usvg to parse a visible stroked path for `{css_color}`, source: {source}"
             );
         }
+    }
+
+    #[test]
+    fn svg_source_inherits_css_fill_on_polygon_and_rebuilds_on_theme_change() {
+        let (mut doc, html, body) = doc_with_author_css(
+            r#"
+            :root { --foreground: oklch(0.145 0 0); }
+            .dark { --foreground: oklch(0.985 0 0); }
+            .fill-foreground { fill: var(--foreground); }
+            "#,
+        );
+        let mut mutator = doc.mutate();
+        let svg = mutator.create_element(
+            qual_name(None, ns!(svg), "svg"),
+            vec![
+                attr("class", "fill-foreground"),
+                attr("width", "30"),
+                attr("height", "10"),
+                attr("viewBox", "0 0 30 10"),
+            ],
+        );
+        let polygon = mutator.create_element(
+            qual_name(None, ns!(svg), "polygon"),
+            vec![attr("points", "0,0 30,0 15,10")],
+        );
+        mutator.append_children(svg, &[polygon]);
+        mutator.append_children(body, &[svg]);
+        drop(mutator);
+
+        doc.resolve_at_frame_time();
+
+        let light_source = doc.get_node(svg).unwrap().svg_source();
+        assert!(
+            !light_source.contains("oklch("),
+            "expected legacy sRGB fill for polygon, got: {light_source}"
+        );
+        let light_tree = doc
+            .get_node(svg)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .svg_data()
+            .unwrap();
+        let light_rgb = first_fill_rgb(light_tree.root())
+            .expect("expected polygon to inherit computed CSS fill");
+        assert!(
+            light_rgb.0 < 30 && light_rgb.1 < 30 && light_rgb.2 < 30,
+            "expected dark light-mode foreground fill, got {light_rgb:?} ({light_source})"
+        );
+
+        doc.mutate()
+            .set_attribute(html, qual_name(None, ns!(), "class"), "dark");
+        doc.resolve_at_frame_time();
+
+        let dark_tree = doc
+            .get_node(svg)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .svg_data()
+            .unwrap();
+        let dark_rgb = first_fill_rgb(dark_tree.root())
+            .expect("expected rebuilt SVG tree to carry dark-mode fill");
+        assert!(
+            dark_rgb.0 > 240 && dark_rgb.1 > 240 && dark_rgb.2 > 240,
+            "expected light dark-mode foreground fill after toggling .dark, got {dark_rgb:?}"
+        );
+    }
+
+    #[test]
+    fn svg_source_css_fill_current_color_overrides_presentation_fill_none_without_duplicates() {
+        let (mut doc, _html, body) = doc_with_author_css(
+            r#"
+            .fill-current { fill: currentColor; }
+            [data-state="on"] .state-fill { fill: currentColor; }
+            "#,
+        );
+        let mut mutator = doc.mutate();
+        let wrapper = mutator.create_element(
+            qual_name(None, ns!(html), "div"),
+            vec![attr("style", "color: rgb(234, 179, 8);")],
+        );
+        let svg = mutator.create_element(
+            qual_name(None, ns!(svg), "svg"),
+            vec![
+                attr("width", "24"),
+                attr("height", "24"),
+                attr("viewBox", "0 0 24 24"),
+                attr("fill", "none"),
+                attr("stroke", "currentColor"),
+                attr("class", "fill-current"),
+            ],
+        );
+        let polygon = mutator.create_element(
+            qual_name(None, ns!(svg), "polygon"),
+            vec![attr(
+                "points",
+                "12,2 15,9 22,9 17,14 19,21 12,17 5,21 7,14 2,9 9,9",
+            )],
+        );
+        mutator.append_children(svg, &[polygon]);
+        mutator.append_children(wrapper, &[svg]);
+        mutator.append_children(body, &[wrapper]);
+        drop(mutator);
+
+        doc.resolve_at_frame_time();
+
+        let source = doc.get_node(svg).unwrap().svg_source();
+        let open_svg_tag = source.split('>').next().unwrap();
+        assert_eq!(
+            open_svg_tag.matches(" fill=\"").count(),
+            1,
+            "expected exactly one fill attribute on <svg>, got: {source}"
+        );
+        assert!(
+            !open_svg_tag.contains(r#"fill="none""#),
+            "expected CSS fill: currentColor to replace raw fill=\"none\", got: {source}"
+        );
+        let tree = doc
+            .get_node(svg)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .svg_data()
+            .unwrap();
+        assert_eq!(first_fill_rgb(tree.root()), Some((234, 179, 8)));
+        assert_eq!(first_stroke_rgb(tree.root()), Some((234, 179, 8)));
+
+        // Removing the CSS class restores presentation fill="none" on rebuild.
+        doc.mutate()
+            .set_attribute(svg, qual_name(None, ns!(), "class"), "state-fill");
+        doc.resolve_at_frame_time();
+        let hollow_tree = doc
+            .get_node(svg)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .svg_data()
+            .unwrap();
+        assert!(
+            first_fill_paint(hollow_tree.root()).is_none(),
+            "expected hollow fill after removing .fill-current"
+        );
+
+        // Toggling data-state="on" on ancestor re-applies fill: currentColor via CONSTRUCT_BOX.
+        doc.mutate()
+            .set_attribute(wrapper, qual_name(None, ns!(), "data-state"), "on");
+        doc.resolve_at_frame_time();
+        let active_tree = doc
+            .get_node(svg)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .svg_data()
+            .unwrap();
+        assert_eq!(first_fill_rgb(active_tree.root()), Some((234, 179, 8)));
+    }
+
+    #[test]
+    fn svg_source_preserves_fill_none_without_author_css_fill() {
+        let (mut doc, _html, body) = doc_with_author_css("");
+        let mut mutator = doc.mutate();
+        let wrapper = mutator.create_element(
+            qual_name(None, ns!(html), "div"),
+            vec![attr("style", "color: rgb(30, 40, 50);")],
+        );
+        let svg = mutator.create_element(
+            qual_name(None, ns!(svg), "svg"),
+            vec![
+                attr("width", "24"),
+                attr("height", "24"),
+                attr("viewBox", "0 0 24 24"),
+                attr("fill", "none"),
+                attr("stroke", "currentColor"),
+                attr("stroke-width", "2"),
+            ],
+        );
+        let polygon = mutator.create_element(
+            qual_name(None, ns!(svg), "polygon"),
+            vec![attr(
+                "points",
+                "12,2 15,9 22,9 17,14 19,21 12,17 5,21 7,14 2,9 9,9",
+            )],
+        );
+        mutator.append_children(svg, &[polygon]);
+        mutator.append_children(wrapper, &[svg]);
+        mutator.append_children(body, &[wrapper]);
+        drop(mutator);
+
+        doc.resolve_at_frame_time();
+
+        let source = doc.get_node(svg).unwrap().svg_source();
+        let open_svg_tag = source.split('>').next().unwrap();
+        assert_eq!(
+            open_svg_tag.matches(" fill=\"").count(),
+            1,
+            "expected single fill=\"none\" attribute on <svg>, got: {source}"
+        );
+        assert!(
+            open_svg_tag.contains(r#"fill="none""#),
+            "expected fill=\"none\" to be preserved, got: {source}"
+        );
+        let tree = doc
+            .get_node(svg)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .svg_data()
+            .unwrap();
+        assert!(
+            first_fill_paint(tree.root()).is_none(),
+            "expected hollow shape with fill=\"none\", got source: {source}"
+        );
+        assert_eq!(first_stroke_rgb(tree.root()), Some((30, 40, 50)));
+    }
+
+    #[test]
+    fn svg_source_preserves_paint_server_url_gradient() {
+        let (mut doc, _html, body) = doc_with_author_css("");
+        let mut mutator = doc.mutate();
+        let svg = mutator.create_element(
+            qual_name(None, ns!(svg), "svg"),
+            vec![
+                attr("width", "100"),
+                attr("height", "100"),
+                attr("viewBox", "0 0 100 100"),
+            ],
+        );
+        let defs = mutator.create_element(qual_name(None, ns!(svg), "defs"), vec![]);
+        let grad = mutator.create_element(
+            qual_name(None, ns!(svg), "linearGradient"),
+            vec![attr("id", "grad")],
+        );
+        let stop0 = mutator.create_element(
+            qual_name(None, ns!(svg), "stop"),
+            vec![attr("offset", "0%"), attr("stop-color", "#3b82f6")],
+        );
+        let stop1 = mutator.create_element(
+            qual_name(None, ns!(svg), "stop"),
+            vec![attr("offset", "100%"), attr("stop-color", "#93c5fd")],
+        );
+        let path = mutator.create_element(
+            qual_name(None, ns!(svg), "path"),
+            vec![attr("fill", "url(#grad)"), attr("d", "M0 0h100v100H0z")],
+        );
+        mutator.append_children(grad, &[stop0, stop1]);
+        mutator.append_children(defs, &[grad]);
+        mutator.append_children(svg, &[defs, path]);
+        mutator.append_children(body, &[svg]);
+        drop(mutator);
+
+        doc.resolve_at_frame_time();
+
+        let source = doc.get_node(svg).unwrap().svg_source();
+        assert!(
+            source.contains(r#"fill="url(#grad)""#),
+            "expected paint server url(#grad) to be preserved verbatim, got: {source}"
+        );
+        let tree = doc
+            .get_node(svg)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .svg_data()
+            .unwrap();
+        assert!(
+            matches!(
+                first_fill_paint(tree.root()),
+                Some(usvg::Paint::LinearGradient(_))
+            ),
+            "expected usvg LinearGradient paint for url(#grad), source: {source}"
+        );
     }
 }
