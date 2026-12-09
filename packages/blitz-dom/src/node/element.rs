@@ -824,6 +824,22 @@ impl ElementData {
                 })
     }
 
+    /// Whether this element can receive focus via pointer/click activation (HTML §6.6.3):
+    /// either sequentially focusable (`self.is_focussable`) or explicitly click-focusable
+    /// via a valid integer `tabindex` (including negative values such as `tabindex="-1"`),
+    /// while excluding disabled form controls and `inert` elements.
+    ///
+    /// Callers with access to `BaseDocument` should still check ancestor-based disablement
+    /// (such as `<fieldset disabled>`) via `BaseDocument::is_form_control_disabled`.
+    pub fn is_click_focusable(&self) -> bool {
+        if (self.can_be_disabled() && self.has_attr(local_name!("disabled")))
+            || self.has_attr(LocalName::from("inert"))
+        {
+            return false;
+        }
+        self.is_focussable || self.attr_parsed::<i32>(local_name!("tabindex")).is_some()
+    }
+
     pub fn flush_style_attribute(&mut self, guard: &SharedRwLock, url_extra_data: &UrlExtraData) {
         let style = self.attrs.iter().find(|attr| {
             attr.name.ns == markup5ever::ns!() && attr.name.local == local_name!("style")
@@ -1342,5 +1358,62 @@ mod tests {
         let bubbled = data.scroll_by(-50.0, 1000.0, 100.0);
         assert_eq!(data.scroll_offset, 0.0);
         assert_eq!(bubbled, -50.0);
+    }
+
+    #[test]
+    fn is_click_focusable_handles_negative_tabindex_and_disabled_guards() {
+        use super::{Attribute, ElementData, LocalName, QualName, ns};
+        use crate::qual_name;
+
+        let attr = |name: QualName, value: &str| Attribute {
+            name,
+            value: value.to_string(),
+        };
+
+        let radio_btn = ElementData::new(
+            qual_name!("button", html),
+            vec![
+                attr(qual_name!("role"), "radio"),
+                attr(qual_name!("tabindex"), "-1"),
+            ],
+        );
+        assert!(!radio_btn.is_focussable);
+        assert!(radio_btn.is_click_focusable());
+
+        let disabled_radio_btn = ElementData::new(
+            qual_name!("button", html),
+            vec![
+                attr(qual_name!("role"), "radio"),
+                attr(qual_name!("tabindex"), "-1"),
+                attr(qual_name!("disabled"), ""),
+            ],
+        );
+        assert!(!disabled_radio_btn.is_focussable);
+        assert!(!disabled_radio_btn.is_click_focusable());
+
+        let plain_div = ElementData::new(qual_name!("div", html), vec![]);
+        assert!(!plain_div.is_click_focusable());
+
+        let roving_div = ElementData::new(
+            qual_name!("div", html),
+            vec![attr(qual_name!("tabindex"), "-1")],
+        );
+        assert!(!roving_div.is_focussable);
+        assert!(roving_div.is_click_focusable());
+
+        let inert_div = ElementData::new(
+            qual_name!("div", html),
+            vec![
+                attr(qual_name!("tabindex"), "-1"),
+                attr(QualName::new(None, ns!(), LocalName::from("inert")), ""),
+            ],
+        );
+        assert!(!inert_div.is_click_focusable());
+
+        let invalid_tabindex_div = ElementData::new(
+            qual_name!("div", html),
+            vec![attr(qual_name!("tabindex"), "abc")],
+        );
+        assert!(!invalid_tabindex_div.is_click_focusable());
     }
 }

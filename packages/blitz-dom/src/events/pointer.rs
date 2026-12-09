@@ -18,7 +18,7 @@ use taffy::AbsoluteAxis;
 
 use crate::{
     BaseDocument, FocusSource,
-    node::{ScrollbarRef, SpecialElementData},
+    node::{ElementData, ScrollbarRef, SpecialElementData},
     scrolling::{FlingState, ScrollAnimationState},
 };
 
@@ -647,9 +647,7 @@ fn update_focus_for_press(doc: &mut BaseDocument, target: NodeId, timestamp: Tim
         }) && !doc.is_controlling_summary(node_id);
         let node = &doc.nodes[node_id];
         if let Some(el) = node.element_data() {
-            if !is_non_controlling_summary
-                && (el.is_focussable || el.attr_parsed::<i32>(local_name!("tabindex")).is_some())
-            {
+            if !is_non_controlling_summary && el.is_click_focusable() {
                 doc.set_focus_to_with_source_at(node_id, FocusSource::Pointer, timestamp);
                 return;
             }
@@ -772,7 +770,10 @@ pub(crate) fn handle_click(
                                 doc.click_count = 0;
                             }
                             let click = doc.nodes[target_node_id].synthetic_click_event(event.mods);
-                            if doc.nodes[target_node_id].is_focussable() {
+                            if doc.nodes[target_node_id]
+                                .element_data()
+                                .is_some_and(ElementData::is_click_focusable)
+                            {
                                 doc.set_focus_to_with_source_at(
                                     target_node_id,
                                     FocusSource::Pointer,
@@ -896,4 +897,149 @@ fn queue_input_and_change(
         DomEventData::Change(BlitzInputEvent { value }),
         timestamp,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use blitz_traits::{
+        events::{
+            BlitzPointerEvent, BlitzPointerId, MouseEventButton, MouseEventButtons, PointerCoords,
+            UiEvent, UiEventData,
+        },
+        node_id::NodeId,
+        shell::{ColorScheme, Viewport},
+    };
+    use keyboard_types::Modifiers;
+
+    use crate::{
+        Attribute, BaseDocument, DocumentConfig, EventDriver, NoopEventHandler, QualName, qual_name,
+    };
+
+    fn attr(name: QualName, value: &str) -> Attribute {
+        Attribute {
+            name,
+            value: value.to_string(),
+        }
+    }
+
+    fn mouse_event(
+        x: f32,
+        y: f32,
+        button: MouseEventButton,
+        buttons: MouseEventButtons,
+    ) -> BlitzPointerEvent {
+        BlitzPointerEvent {
+            id: BlitzPointerId::MOUSE,
+            is_primary: true,
+            coords: PointerCoords {
+                page_x: x,
+                page_y: y,
+                screen_x: x,
+                screen_y: y,
+                client_x: x,
+                client_y: y,
+            },
+            button,
+            buttons,
+            mods: Modifiers::empty(),
+            details: Default::default(),
+            element: Default::default(),
+            active_pointers: Default::default(),
+        }
+    }
+
+    fn click_node_center(doc: &mut BaseDocument, node_id: NodeId) {
+        let rect = doc
+            .get_client_bounding_rect(node_id)
+            .expect("node must have a bounding rect");
+        let x = (rect.x + rect.width / 2.0) as f32;
+        let y = (rect.y + rect.height / 2.0) as f32;
+        let mut driver = EventDriver::new(doc, NoopEventHandler);
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(mouse_event(
+            x,
+            y,
+            MouseEventButton::Main,
+            MouseEventButtons::Primary,
+        ))));
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerUp(mouse_event(
+            x,
+            y,
+            MouseEventButton::Main,
+            MouseEventButtons::None,
+        ))));
+    }
+
+    #[test]
+    fn label_click_focuses_negative_tabindex_control_but_not_disabled_control() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![attr(qual_name!("style"), "margin:0")],
+        );
+        let label_r2 = mutator.create_element(
+            qual_name!("label", html),
+            vec![
+                attr(qual_name!("for"), "r2"),
+                attr(qual_name!("style"), "display:block;width:100px;height:20px"),
+            ],
+        );
+        let r2 = mutator.create_element(
+            qual_name!("button", html),
+            vec![
+                attr(qual_name!("id"), "r2"),
+                attr(qual_name!("type"), "button"),
+                attr(qual_name!("role"), "radio"),
+                attr(qual_name!("tabindex"), "-1"),
+                attr(qual_name!("style"), "display:block;width:100px;height:20px"),
+            ],
+        );
+        let label_r3 = mutator.create_element(
+            qual_name!("label", html),
+            vec![
+                attr(qual_name!("for"), "r3"),
+                attr(qual_name!("style"), "display:block;width:100px;height:20px"),
+            ],
+        );
+        let r3 = mutator.create_element(
+            qual_name!("button", html),
+            vec![
+                attr(qual_name!("id"), "r3"),
+                attr(qual_name!("type"), "button"),
+                attr(qual_name!("role"), "radio"),
+                attr(qual_name!("tabindex"), "-1"),
+                attr(qual_name!("disabled"), ""),
+                attr(qual_name!("style"), "display:block;width:100px;height:20px"),
+            ],
+        );
+        mutator.append_children(body, &[label_r2, r2, label_r3, r3]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve_at_frame_time();
+
+        // Clicking <label for="r2"> focuses the tabindex="-1" radio button #r2.
+        click_node_center(&mut doc, label_r2);
+        assert_eq!(doc.focus_node_id, Some(r2));
+
+        // Direct click on disabled tabindex="-1" button #r3 leaves focus unchanged (does not focus #r3).
+        click_node_center(&mut doc, r3);
+        assert_eq!(doc.focus_node_id, Some(r2));
+        assert_ne!(doc.focus_node_id, Some(r3));
+
+        // Clicking <label for="r3"> targeting disabled #r3 does not focus #r3.
+        click_node_center(&mut doc, label_r3);
+        assert_ne!(doc.focus_node_id, Some(r3));
+
+        // Direct click on enabled tabindex="-1" button #r2 focuses #r2.
+        click_node_center(&mut doc, r2);
+        assert_eq!(doc.focus_node_id, Some(r2));
+    }
 }
