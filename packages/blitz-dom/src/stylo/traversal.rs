@@ -81,6 +81,7 @@ impl crate::document::BaseDocument {
         };
 
         let mut nodes_needing_style_image_flush = Vec::new();
+        let mut newly_hidden_nodes = Vec::new();
         if let Some(root) = self.try_root_element() {
             let token = RecalcStyle::pre_traverse(BlitzNode(root), &context);
 
@@ -99,12 +100,7 @@ impl crate::document::BaseDocument {
                 style::driver::traverse_dom(&traverser, token, rayon_pool);
                 nodes_needing_style_image_flush =
                     std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
-                // A subtree that becomes `display: none` skips the out-of-flow pass.
-                // Clear its hoisted lists so rounding won't visit boxes from the
-                // last visible layout that have lost their styles or been removed.
-                for node_id in traverser.newly_hidden_nodes.into_inner().unwrap() {
-                    self.clear_subtree_hoisted_children(node_id);
-                }
+                newly_hidden_nodes = traverser.newly_hidden_nodes.into_inner().unwrap();
                 #[cfg(feature = "svg")]
                 for svg_root_id in traverser.damaged_svg_roots.into_inner().unwrap() {
                     if let Some(node) = self.nodes.get_mut(svg_root_id) {
@@ -112,6 +108,13 @@ impl crate::document::BaseDocument {
                     }
                 }
             }
+        }
+        // A subtree that becomes `display: none` skips box construction and the
+        // out-of-flow pass. Clear its hoisted lists and box-tree layout state so
+        // later passes won't visit boxes that have lost their styles or been removed.
+        for node_id in newly_hidden_nodes {
+            self.clear_subtree_hoisted_children(node_id);
+            self.clear_subtree_layout_state(node_id);
         }
         self.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);
@@ -196,6 +199,7 @@ impl crate::document::BaseDocument {
         };
 
         let mut nodes_needing_style_image_flush = Vec::new();
+        let mut newly_hidden_nodes = Vec::new();
         if let Some(root) = self.try_root_element() {
             let token = RecalcStyle::pre_traverse(BlitzNode(root), &context);
 
@@ -212,9 +216,7 @@ impl crate::document::BaseDocument {
                 style::driver::traverse_dom(&traverser, token, rayon_pool);
                 nodes_needing_style_image_flush =
                     std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
-                for node_id in traverser.newly_hidden_nodes.into_inner().unwrap() {
-                    self.clear_subtree_hoisted_children(node_id);
-                }
+                newly_hidden_nodes = traverser.newly_hidden_nodes.into_inner().unwrap();
                 #[cfg(feature = "svg")]
                 for svg_root_id in traverser.damaged_svg_roots.into_inner().unwrap() {
                     if let Some(node) = self.nodes.get_mut(svg_root_id) {
@@ -222,6 +224,10 @@ impl crate::document::BaseDocument {
                     }
                 }
             }
+        }
+        for node_id in newly_hidden_nodes {
+            self.clear_subtree_hoisted_children(node_id);
+            self.clear_subtree_layout_state(node_id);
         }
         self.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);

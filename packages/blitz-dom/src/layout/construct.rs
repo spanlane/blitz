@@ -422,8 +422,10 @@ fn collect_layout_children_with_wrap(
     if let Some(display) = doc.nodes[container_node_id].display_style() {
         if display.is_none() {
             doc.iter_subtree_mut(container_node_id, |id, doc| doc.reset_node_scroll_state(id));
+            doc.clear_subtree_layout_state(container_node_id);
         } else if matches!(display.inside(), DisplayInside::Contents) {
             doc.reset_node_scroll_state(container_node_id);
+            doc.clear_node_layout_state(container_node_id);
         }
         *doc.nodes[container_node_id].display_constructed_as_mut() = display;
     }
@@ -454,12 +456,15 @@ fn collect_layout_children_with_wrap(
                 })
                 .unwrap_or((false, false));
             if tag_name == "textarea" {
+                doc.clear_descendants_layout_state(container_node_id);
                 create_text_editor(doc, container_node_id, true);
                 return;
             } else if is_text_entry {
+                doc.clear_descendants_layout_state(container_node_id);
                 create_text_editor(doc, container_node_id, false);
                 return;
             } else if is_checkbox_or_radio {
+                doc.clear_descendants_layout_state(container_node_id);
                 create_checkbox_input(doc, container_node_id);
                 return;
             }
@@ -473,6 +478,7 @@ fn collect_layout_children_with_wrap(
             doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
                 doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
             });
+            doc.clear_descendants_layout_state(container_node_id);
 
             match crate::util::parse_svg(
                 outer_html.as_bytes(),
@@ -533,10 +539,13 @@ fn collect_layout_children_with_wrap(
     );
 
     match container_display.inside() {
-        DisplayInside::None => {}
+        DisplayInside::None => {
+            // Subtree layout state already cleared above when `display.is_none()`.
+        }
         DisplayInside::Contents => {
             doc.nodes[container_node_id]
                 .remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
+            // Own layout state already cleared above when `DisplayInside::Contents`.
             // display:contents is transparent for box generation: hoist the
             // children THEMSELVES (not their layout children) into the
             // parent, recursing only through nested contents nodes.
@@ -1047,7 +1056,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
 
     iter_children_and_pseudos!(doc.nodes[inline_context_root_node_id], |child_id| {
         find_inline_layout_embedded_boxes_recursive(
-            &mut doc.nodes,
+            doc,
             inline_context_root_node_id,
             child_id,
             layout_children,
@@ -1056,10 +1065,15 @@ pub(crate) fn find_inline_layout_embedded_boxes(
 
     fn flush_inline_pseudos_recursive(doc: &mut BaseDocument, node_id: NodeId) {
         doc.iter_children_mut(node_id, |child_id, doc| {
-            flush_pseudo_elements(doc, child_id);
-            let display = doc.nodes[node_id]
+            let display = doc.nodes[child_id]
                 .display_style()
                 .unwrap_or(Display::inline());
+            if display.is_none() {
+                // Teardown of `display: none` subtrees and their pseudos is
+                // handled by `clear_subtree_layout_state`.
+                return;
+            }
+            flush_pseudo_elements(doc, child_id);
             let do_recurse = match (display.outside(), display.inside()) {
                 (DisplayOutside::None, DisplayInside::Contents) => true,
                 (DisplayOutside::Inline, DisplayInside::Flow) => true,
@@ -1072,71 +1086,106 @@ pub(crate) fn find_inline_layout_embedded_boxes(
     }
 
     fn find_inline_layout_embedded_boxes_recursive(
-        nodes: &mut crate::NodeTree,
+        doc: &mut BaseDocument,
         parent_id: NodeId,
         node_id: NodeId,
         layout_children: &mut ThinVec<NodeId>,
     ) {
-        let node = &mut nodes[node_id];
+        enum Action {
+            HiddenInput,
+            None,
+            Contents,
+            InlineBox,
+            Br,
+            InlineFlow,
+            Leaf,
+        }
 
-        // Set layout_parent for node.
-        node.layout_parent.set(Some(parent_id));
+        let action = {
+            let node = &mut doc.nodes[node_id];
 
-        match &node.data {
-            NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
-                // if the input type is hidden, hide it
-                if *element_data.name.local == *"input" {
-                    if let Some("hidden") = element_data.attr(local_name!("type")) {
-                        return;
-                    }
-                }
+            // Set layout_parent for node.
+            node.layout_parent.set(Some(parent_id));
 
-                let display = node.display_style().unwrap_or(Display::inline());
-
-                match (display.outside(), display.inside()) {
-                    (DisplayOutside::None, DisplayInside::None) => {
-                        node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                    }
-                    (DisplayOutside::None, DisplayInside::Contents) => {
-                        node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                        iter_children_and_pseudos!(nodes[node_id], |child_id| {
-                            find_inline_layout_embedded_boxes_recursive(
-                                nodes,
-                                parent_id,
-                                child_id,
-                                layout_children,
-                            );
-                        });
-                    }
-                    (DisplayOutside::Inline, DisplayInside::Flow) => {
-                        let tag_name = &element_data.name.local;
-
-                        if is_inline_box_element(tag_name) {
-                            layout_children.push(node_id);
-                        } else if *tag_name == local_name!("br") {
-                            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                        } else {
-                            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                            iter_children_and_pseudos!(nodes[node_id], |child_id| {
-                                find_inline_layout_embedded_boxes_recursive(
-                                    nodes,
-                                    node_id,
-                                    child_id,
-                                    layout_children,
-                                );
-                            });
+            match &node.data {
+                NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
+                    // if the input type is hidden, hide it
+                    if *element_data.name.local == *"input"
+                        && matches!(element_data.attr(local_name!("type")), Some("hidden"))
+                    {
+                        Action::HiddenInput
+                    } else {
+                        let display = node.display_style().unwrap_or(Display::inline());
+                        match (display.outside(), display.inside()) {
+                            (DisplayOutside::None, DisplayInside::None) => Action::None,
+                            (DisplayOutside::None, DisplayInside::Contents) => Action::Contents,
+                            (DisplayOutside::Inline, DisplayInside::Flow) => {
+                                let tag_name = &element_data.name.local;
+                                if is_inline_box_element(tag_name) {
+                                    Action::InlineBox
+                                } else if *tag_name == local_name!("br") {
+                                    Action::Br
+                                } else {
+                                    Action::InlineFlow
+                                }
+                            }
+                            // Inline box
+                            (_, _) => Action::InlineBox,
                         }
                     }
-                    // Inline box
-                    (_, _) => {
-                        layout_children.push(node_id);
-                    }
-                };
+                }
+                NodeData::Comment { .. } | NodeData::Text(_) => Action::Leaf,
+                NodeData::Document(_) => unreachable!(),
             }
-            NodeData::Comment { .. } | NodeData::Text(_) => {
-                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+        };
+
+        match action {
+            Action::HiddenInput => {
+                doc.clear_subtree_layout_state(node_id);
             }
-            NodeData::Document(_) => unreachable!(),
+            Action::None => {
+                doc.nodes[node_id]
+                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                doc.clear_subtree_layout_state(node_id);
+            }
+            Action::Contents => {
+                doc.nodes[node_id]
+                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                doc.clear_node_layout_state(node_id);
+                iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
+                    find_inline_layout_embedded_boxes_recursive(
+                        doc,
+                        parent_id,
+                        child_id,
+                        layout_children,
+                    );
+                });
+            }
+            Action::InlineBox => {
+                layout_children.push(node_id);
+            }
+            Action::Br => {
+                doc.nodes[node_id]
+                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                doc.clear_subtree_layout_state(node_id);
+            }
+            Action::InlineFlow => {
+                doc.nodes[node_id]
+                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                doc.clear_node_layout_state(node_id);
+                iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
+                    find_inline_layout_embedded_boxes_recursive(
+                        doc,
+                        node_id,
+                        child_id,
+                        layout_children,
+                    );
+                });
+            }
+            Action::Leaf => {
+                doc.nodes[node_id]
+                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            }
         }
     }
 }

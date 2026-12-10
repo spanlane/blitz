@@ -199,6 +199,94 @@ impl BaseDocument {
         }
         hoisted.clear();
     }
+
+    /// Clear this node's own box-tree container state (`layout_children` and owned
+    /// `anonymous_blocks`) when it no longer owns a layout box while its children
+    /// may participate elsewhere in the layout tree.
+    pub(crate) fn clear_node_layout_state(&mut self, node_id: DomNodeId) {
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return;
+        };
+        let old_layout_children = node.layout_children.borrow_mut().take();
+        let old_anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
+
+        if let Some(children) = old_layout_children {
+            for child_id in children {
+                if let Some(child) = self.nodes.get(child_id) {
+                    if child.layout_parent.get() == Some(node_id) {
+                        child.layout_parent.set(None);
+                    }
+                }
+            }
+        }
+
+        for anon_id in old_anonymous_blocks {
+            self.deallocate_anonymous_block(anon_id);
+        }
+    }
+
+    /// Recursively clear box-tree layout state (`layout_children`, owned
+    /// `anonymous_blocks`, and `::before`/`::after` pseudo-elements) for this node
+    /// and its subtree, clearing `layout_parent` on strict descendants while
+    /// keeping `node_id.layout_parent` intact so its parent can finish damage
+    /// propagation cleanly.
+    pub(crate) fn clear_subtree_layout_state(&mut self, node_id: DomNodeId) {
+        self.clear_subtree_layout_state_inner(node_id, false);
+    }
+
+    /// Clear box-tree layout state for all DOM descendants of `node_id` (used for
+    /// replaced/opaque elements like `<svg>`, `<input>`, and `<textarea>` whose
+    /// descendants do not participate in box construction).
+    pub(crate) fn clear_descendants_layout_state(&mut self, node_id: DomNodeId) {
+        if !self.nodes.contains_key(node_id) || self.nodes[node_id].is_anonymous() {
+            return;
+        }
+        let children = std::mem::take(&mut self.nodes[node_id].children);
+        for child_id in children.iter().copied() {
+            self.clear_subtree_layout_state_inner(child_id, true);
+        }
+        self.nodes[node_id].children = children;
+    }
+
+    fn clear_subtree_layout_state_inner(
+        &mut self,
+        node_id: DomNodeId,
+        clear_own_layout_parent: bool,
+    ) {
+        if !self.nodes.contains_key(node_id) {
+            return;
+        }
+
+        self.clear_node_layout_state(node_id);
+
+        if clear_own_layout_parent {
+            if let Some(node) = self.nodes.get(node_id) {
+                node.layout_parent.set(None);
+            }
+        }
+
+        let (before, after) = {
+            let node = &self.nodes[node_id];
+            (node.before(), node.after())
+        };
+        if let Some(before_id) = before {
+            self.remove_and_drop_pe(before_id);
+            self.nodes[node_id].set_pe_by_index(1, None);
+        }
+        if let Some(after_id) = after {
+            self.remove_and_drop_pe(after_id);
+            self.nodes[node_id].set_pe_by_index(0, None);
+        }
+
+        // Anonymous blocks borrow their children from the DOM tree.
+        if !self.nodes[node_id].is_anonymous() {
+            let children = std::mem::take(&mut self.nodes[node_id].children);
+            for child_id in children.iter().copied() {
+                self.clear_subtree_layout_state_inner(child_id, true);
+            }
+            self.nodes[node_id].children = children;
+        }
+    }
 }
 
 impl LayoutPassState<'_> {

@@ -448,15 +448,22 @@ impl BaseDocument {
             } else {
                 //if damage.contains(CONSTRUCT_DESCENDENT) {
                 let layout_children = doc.nodes[node_id].layout_children.borrow_mut().take();
-                if let Some(layout_children) = layout_children {
+                if let Some(mut layout_children) = layout_children {
+                    let mut had_stale = false;
                     for child_id in layout_children.iter().copied() {
-                        // Anonymous blocks and pseudo-elements can be removed from the
-                        // slab between render passes; skip stale IDs.
+                        debug_assert!(
+                            doc.nodes.contains_key(child_id),
+                            "stale layout child {child_id:?} of {node_id:?} survived into resolve_layout_children"
+                        );
                         if !doc.nodes.contains_key(child_id) {
+                            had_stale = true;
                             continue;
                         }
                         resolve_layout_children_recursive(doc, child_id);
                         doc.nodes[child_id].layout_parent.set(Some(node_id));
+                    }
+                    if had_stale {
+                        layout_children.retain(|id| doc.nodes.contains_key(*id));
                     }
 
                     *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children);

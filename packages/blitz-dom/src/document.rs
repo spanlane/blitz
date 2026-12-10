@@ -1457,6 +1457,17 @@ impl BaseDocument {
             self.deallocate_anonymous_block(nested_id);
         }
 
+        let layout_children = self.nodes[anon_id].layout_children.borrow_mut().take();
+        if let Some(children) = layout_children {
+            for child_id in children {
+                if let Some(child) = self.nodes.get(child_id) {
+                    if child.layout_parent.get() == Some(anon_id) {
+                        child.layout_parent.set(None);
+                    }
+                }
+            }
+        }
+
         self.remove_node_from_tree(anon_id);
     }
 

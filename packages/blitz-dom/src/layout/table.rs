@@ -695,6 +695,7 @@ fn collect_table_cells(
 
     if display.outside() == DisplayOutside::None {
         node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+        doc.clear_subtree_layout_state(node_id);
         return;
     }
 
@@ -731,6 +732,7 @@ fn collect_table_cells(
         | DisplayInside::TableHeaderGroup
         | DisplayInside::TableFooterGroup => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            doc.clear_node_layout_state(node_id);
             run.close();
             let first_row = rows.len();
             let mut group_run = AnonymousRunState::default();
@@ -762,6 +764,7 @@ fn collect_table_cells(
         }
         DisplayInside::Contents => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            doc.clear_node_layout_state(node_id);
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
                 collect_table_cells(
@@ -802,6 +805,7 @@ fn collect_table_cells(
                 is_constrained: height.is_some(),
             });
 
+            doc.clear_node_layout_state(node_id);
             let mut row_run = AnonymousRunState::default();
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
@@ -1009,10 +1013,12 @@ fn collect_table_cells(
         }
         DisplayInside::TableColumnGroup | DisplayInside::TableColumn => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            doc.clear_subtree_layout_state(node_id);
             run.close();
         }
         DisplayInside::None => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            doc.clear_subtree_layout_state(node_id);
             // Ignore
         }
     }

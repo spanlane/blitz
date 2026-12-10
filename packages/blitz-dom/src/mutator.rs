@@ -813,6 +813,9 @@ impl DocumentMutator<'_> {
         }
         let parent = &mut self.doc.nodes[node_id];
         let children = mem::take(&mut parent.children);
+        if !children.is_empty() {
+            parent.insert_damage(ALL_DAMAGE);
+        }
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
 
         if parent_is_in_doc {
@@ -1370,6 +1373,25 @@ impl<'doc> DocumentMutator<'doc> {
                 doc.add_to_id_map(&id_attr, node_id);
             }
 
+            let (before, after) = {
+                let node = &doc.nodes[node_id];
+                (node.before(), node.after())
+            };
+            for pe_id in [before, after].into_iter().flatten() {
+                let pe_children = if let Some(pe) = doc.nodes.get_mut(pe_id) {
+                    pe.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
+                    pe.insert_damage(ALL_DAMAGE);
+                    pe.children.clone()
+                } else {
+                    continue;
+                };
+                for pe_child_id in pe_children {
+                    if let Some(pe_child) = doc.nodes.get_mut(pe_child_id) {
+                        pe_child.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
+                    }
+                }
+            }
+
             let node = &mut doc.nodes[node_id];
             let NodeData::Element(ref mut element) = node.data else {
                 return;
@@ -1430,6 +1452,33 @@ impl<'doc> DocumentMutator<'doc> {
             doc.nodes[node_id]
                 .flags
                 .set(NodeFlags::IS_IN_DOCUMENT, false);
+
+            // Tear down box-tree state for detached nodes: clear layout_children,
+            // deallocate owned anonymous blocks (not in DOM `children`), and clear
+            // layout state + `IS_IN_DOCUMENT` on `::before`/`::after` pseudos.
+            doc.clear_node_layout_state(node_id);
+            doc.nodes[node_id].layout_parent.set(None);
+            let (before, after) = {
+                let node = &doc.nodes[node_id];
+                (node.before(), node.after())
+            };
+            for pe_id in [before, after].into_iter().flatten() {
+                doc.clear_node_layout_state(pe_id);
+                doc.clear_interaction_state_for_removed_node(pe_id);
+                let pe_children = if let Some(pe) = doc.nodes.get_mut(pe_id) {
+                    pe.flags.set(NodeFlags::IS_IN_DOCUMENT, false);
+                    pe.layout_parent.set(None);
+                    pe.children.clone()
+                } else {
+                    continue;
+                };
+                for pe_child_id in pe_children {
+                    if let Some(pe_child) = doc.nodes.get_mut(pe_child_id) {
+                        pe_child.flags.set(NodeFlags::IS_IN_DOCUMENT, false);
+                        pe_child.layout_parent.set(None);
+                    }
+                }
+            }
 
             // Clear any interaction state that references this node, running
             // the usual teardown steps (unhover/unactive the surviving
@@ -3461,5 +3510,303 @@ mod test {
                 m.insert_nodes_before(ids[1], &[new]);
             },
         );
+    }
+
+    fn new_layout_teardown_doc(css: &str) -> BaseDocument {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        doc.add_user_agent_stylesheet(crate::UserAgentStylesheet::parse(&format!(
+            "html, div {{ display: block }} {css}"
+        )));
+        let root_id = doc.root_node().id;
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html"), vec![]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+        doc
+    }
+
+    #[test]
+    fn hide_ancestor_and_remove_descendant_resolves_without_panic() {
+        let mut doc = new_layout_teardown_doc(HIDDEN_CSS);
+        let root_el = doc.root_element().id;
+
+        // Same-batch hide + remove descendant (blitz #1577).
+        let (ancestor1, middle1, leaf1, ancestor2, middle2, leaf2) = {
+            let mut m = doc.mutate();
+            let a1 = div(&mut m, &[]);
+            let mid1 = div(&mut m, &[]);
+            let l1 = div(&mut m, &[]);
+            m.append_children(mid1, &[l1]);
+            m.append_children(a1, &[mid1]);
+
+            let a2 = div(&mut m, &[]);
+            let mid2 = div(&mut m, &[]);
+            let l2 = div(&mut m, &[]);
+            m.append_children(mid2, &[l2]);
+            m.append_children(a2, &[mid2]);
+
+            m.append_children(root_el, &[a1, a2]);
+            (a1, mid1, l1, a2, mid2, l2)
+        };
+        doc.resolve_at_frame_time();
+        assert!(
+            doc.nodes[middle1]
+                .layout_children
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.contains(&leaf1))
+        );
+
+        // Batch 1: hide ancestor1 and drop leaf1 in the same mutation batch.
+        {
+            let mut m = doc.mutate();
+            m.set_attribute(ancestor1, qual_name!("class"), "hidden");
+            m.remove_and_drop_node(leaf1);
+        }
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[middle1].layout_children.borrow().is_none());
+
+        // Batch 2 (separate frame via resolve_frame): hide ancestor2 first, then drop leaf2.
+        let frame_time = doc.time_origin;
+        {
+            let mut m = doc.mutate();
+            m.set_attribute(ancestor2, qual_name!("class"), "hidden");
+        }
+        doc.resolve_frame(frame_time);
+        assert!(doc.nodes[middle2].layout_children.borrow().is_none());
+
+        {
+            let mut m = doc.mutate();
+            m.remove_and_drop_node(leaf2);
+        }
+        doc.resolve_frame(frame_time);
+        assert!(doc.nodes[middle2].layout_children.borrow().is_none());
+    }
+
+    #[test]
+    fn inline_root_pseudo_child_toggling_to_display_none_resolves_without_panic() {
+        let mut doc = new_layout_teardown_doc(
+            ".hidden { display: none } .with-after::after { content: 'x'; display: block; width: 10px; height: 10px; }",
+        );
+        let root_el = doc.root_element().id;
+        let (_container, child) = {
+            let mut m = doc.mutate();
+            let container = div(&mut m, &[]);
+            let text = m.create_text_node("hello ");
+            let child = div(&mut m, &[("class", "with-after")]);
+            m.append_children(container, &[text, child]);
+            m.append_children(root_el, &[container]);
+            (container, child)
+        };
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[child].after().is_some());
+
+        // Toggle child to `display: none` with zero DOM removals: container switches to
+        // an inline root while child's `::after` pseudo-element is torn down.
+        {
+            let mut m = doc.mutate();
+            m.set_attribute(child, qual_name!("class"), "with-after hidden");
+        }
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[child].after().is_none());
+        assert!(doc.nodes[child].layout_children.borrow().is_none());
+
+        // Unhiding restores the pseudo-element cleanly.
+        {
+            let mut m = doc.mutate();
+            m.set_attribute(child, qual_name!("class"), "with-after");
+        }
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[child].after().is_some());
+    }
+
+    #[test]
+    fn block_with_after_transitioning_to_inline_or_contents_resolves_without_panic() {
+        let mut doc = new_layout_teardown_doc(
+            "
+            .target::after { content: 'x'; display: inline-block; width: 10px; height: 10px; }
+            .as-inline { display: inline; }
+            .as-contents { display: contents; }
+            .no-after::after { content: none; }
+            ",
+        );
+        let root_el = doc.root_element().id;
+        let (inline_target_drop_pe, inline_target_keep_pe, contents_target) = {
+            let mut m = doc.mutate();
+            let c1 = div(&mut m, &[]);
+            let t1_prefix = m.create_text_node("a ");
+            let t1 = div(&mut m, &[("class", "target")]);
+            let t1_text = m.create_text_node("b");
+            m.append_children(t1, &[t1_text]);
+            m.append_children(c1, &[t1_prefix, t1]);
+
+            let c2 = div(&mut m, &[]);
+            let t2_prefix = m.create_text_node("c ");
+            let t2 = div(&mut m, &[("class", "target")]);
+            let t2_text = m.create_text_node("d");
+            m.append_children(t2, &[t2_text]);
+            m.append_children(c2, &[t2_prefix, t2]);
+
+            let c3 = div(&mut m, &[]);
+            let t3 = div(&mut m, &[("class", "target")]);
+            let inner = div(&mut m, &[]);
+            m.append_children(t3, &[inner]);
+            m.append_children(c3, &[t3]);
+
+            m.append_children(root_el, &[c1, c2, c3]);
+            (t1, t2, t3)
+        };
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[inline_target_drop_pe].after().is_some());
+        assert!(doc.nodes[inline_target_keep_pe].after().is_some());
+        assert!(doc.nodes[contents_target].after().is_some());
+
+        // Transition block containers with `::after` to `display: inline` and `display: contents`
+        // (blitz #1234).
+        {
+            let mut m = doc.mutate();
+            m.set_attribute(
+                inline_target_drop_pe,
+                qual_name!("class"),
+                "target as-inline no-after",
+            );
+            m.set_attribute(
+                inline_target_keep_pe,
+                qual_name!("class"),
+                "target as-inline",
+            );
+            m.set_attribute(
+                contents_target,
+                qual_name!("class"),
+                "target as-contents no-after",
+            );
+        }
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[inline_target_drop_pe].after().is_none());
+        assert!(
+            doc.nodes[inline_target_drop_pe]
+                .layout_children
+                .borrow()
+                .is_none()
+        );
+        assert!(doc.nodes[inline_target_keep_pe].after().is_some());
+        assert!(
+            doc.nodes[inline_target_keep_pe]
+                .layout_children
+                .borrow()
+                .is_none()
+        );
+        assert!(doc.nodes[contents_target].after().is_none());
+        assert!(
+            doc.nodes[contents_target]
+                .layout_children
+                .borrow()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn remove_and_drop_all_children_resolves_without_panic() {
+        // Deliberately omit `:empty` / `:has()` rules so the container relies on
+        // `remove_and_drop_all_children` inserting construction damage itself.
+        let mut doc = new_layout_teardown_doc("div { height: 10px; }");
+        let root_el = doc.root_element().id;
+        let container = {
+            let mut m = doc.mutate();
+            let container = div(&mut m, &[]);
+            let c1 = div(&mut m, &[]);
+            let c2 = div(&mut m, &[]);
+            m.append_children(container, &[c1, c2]);
+            m.append_children(root_el, &[container]);
+            container
+        };
+        doc.resolve_at_frame_time();
+        assert_eq!(
+            doc.nodes[container]
+                .layout_children
+                .borrow()
+                .as_ref()
+                .map(|c| c.len()),
+            Some(2)
+        );
+
+        {
+            let mut m = doc.mutate();
+            m.remove_and_drop_all_children(container);
+        }
+        doc.resolve_at_frame_time();
+        assert!(
+            doc.nodes[container]
+                .layout_children
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.is_empty())
+        );
+    }
+
+    #[test]
+    fn detach_subtree_with_anon_blocks_and_pseudos_clears_layout_state() {
+        let mut doc = new_layout_teardown_doc(
+            ".has-after::after { content: 'x'; display: block; width: 10px; height: 10px; }",
+        );
+        let root_el = doc.root_element().id;
+        let (host, branch, block_child) = {
+            let mut m = doc.mutate();
+            let host = div(&mut m, &[]);
+            let branch = div(&mut m, &[("class", "has-after")]);
+            let inline_text = m.create_text_node("inline text");
+            let block_child = div(&mut m, &[]);
+            m.append_children(branch, &[inline_text, block_child]);
+            m.append_children(host, &[branch]);
+            m.append_children(root_el, &[host]);
+            (host, branch, block_child)
+        };
+        doc.resolve_at_frame_time();
+
+        let anon_ids = doc.nodes[branch].anonymous_blocks.clone();
+        let pe_id = doc.nodes[branch]
+            .after()
+            .expect("branch should have ::after pseudo-element");
+        assert!(
+            !anon_ids.is_empty(),
+            "mixed inline+block children should create an anonymous block"
+        );
+        assert!(doc.nodes[pe_id].flags.is_in_document());
+
+        // Detach without dropping.
+        {
+            let mut m = doc.mutate();
+            m.remove_node(branch);
+        }
+        doc.resolve_at_frame_time();
+
+        for anon_id in anon_ids {
+            assert!(
+                !doc.nodes.contains_key(anon_id),
+                "owned anonymous block {anon_id:?} should be deallocated on detach"
+            );
+        }
+        assert!(doc.nodes[branch].anonymous_blocks.is_empty());
+        assert!(!doc.nodes[branch].flags.is_in_document());
+        assert!(doc.nodes[branch].layout_children.borrow().is_none());
+        assert!(doc.nodes[branch].layout_parent.get().is_none());
+        assert!(!doc.nodes[pe_id].flags.is_in_document());
+        assert!(doc.nodes[pe_id].layout_children.borrow().is_none());
+        assert!(doc.nodes[pe_id].layout_parent.get().is_none());
+        assert!(!doc.nodes[block_child].flags.is_in_document());
+        assert!(doc.nodes[block_child].layout_children.borrow().is_none());
+        assert!(doc.nodes[block_child].layout_parent.get().is_none());
+
+        // Re-attaching the detached subtree restores document membership cleanly.
+        {
+            let mut m = doc.mutate();
+            m.append_children(host, &[branch]);
+        }
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[branch].flags.is_in_document());
+        assert!(doc.nodes[pe_id].flags.is_in_document());
     }
 }
