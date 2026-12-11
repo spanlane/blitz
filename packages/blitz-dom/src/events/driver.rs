@@ -432,7 +432,8 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             UiEventData::Wheel(data) => {
                 let mut doc = self.doc.inner_mut();
                 let mut gesture = doc.wheel_gesture;
-                let (target, cancelable) = gesture.begin_wheel_dispatch(&doc, &data, target);
+                let (target, cancelable) =
+                    gesture.begin_wheel_dispatch(&doc, &data, target, timestamp);
                 doc.wheel_gesture = gesture;
                 drop(doc);
                 let mut dom_event = DomEvent::new(

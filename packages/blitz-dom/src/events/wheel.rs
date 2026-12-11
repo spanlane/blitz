@@ -4,7 +4,6 @@ use blitz_traits::{
     time::Timestamp,
 };
 use std::time::Duration;
-use web_time::Instant;
 
 use crate::{
     BaseDocument,
@@ -59,7 +58,7 @@ pub(crate) struct WheelGesture {
     latched_x: Option<ScrollTarget>,
     latched_y: Option<ScrollTarget>,
     wheel_target: Option<NodeId>,
-    wheel_latch: Option<(Instant, f32, f32)>,
+    wheel_latch: Option<(Timestamp, f32, f32)>,
     last_pointer: Option<(f32, f32)>,
 }
 
@@ -133,15 +132,21 @@ impl WheelGesture {
         }
     }
 
-    fn is_wheel_burst_active(&self, now: Instant, cx: f32, cy: f32) -> bool {
+    fn is_wheel_burst_active(&self, now: Timestamp, cx: f32, cy: f32) -> bool {
         self.wheel_latch.is_some_and(|(t, lx, ly)| {
-            now.saturating_duration_since(t) <= Self::WHEEL_LATCH_TIMEOUT
+            now >= t
+                && (now - t) <= Self::WHEEL_LATCH_TIMEOUT
                 && (cx - lx).abs() <= Self::POINTER_MOVE_THRESHOLD
                 && (cy - ly).abs() <= Self::POINTER_MOVE_THRESHOLD
         })
     }
 
-    pub(crate) fn has_active_latch_for(&self, doc: &BaseDocument, event: &BlitzWheelEvent) -> bool {
+    pub(crate) fn has_active_latch_for(
+        &self,
+        doc: &BaseDocument,
+        event: &BlitzWheelEvent,
+        now: Timestamp,
+    ) -> bool {
         let has_valid_x = self
             .latched_x
             .is_some_and(|t| doc.is_valid_scroll_target(t));
@@ -156,7 +161,7 @@ impl WheelGesture {
             ) {
                 return false;
             }
-            if !self.is_wheel_burst_active(Instant::now(), event.client_x(), event.client_y()) {
+            if !self.is_wheel_burst_active(now, event.client_x(), event.client_y()) {
                 return false;
             }
             let (raw_x, raw_y) = event.delta.to_pixels(WHEEL_LINE_PX);
@@ -179,12 +184,12 @@ impl WheelGesture {
         doc: &BaseDocument,
         event: &BlitzWheelEvent,
         fallback_target: NodeId,
+        now: Timestamp,
     ) -> (NodeId, bool) {
         if event.mods.contains(keyboard_types::Modifiers::CONTROL) {
             return (fallback_target, true);
         }
-        let cancelable = !self.has_active_latch_for(doc, event);
-        let now = Instant::now();
+        let cancelable = !self.has_active_latch_for(doc, event, now);
         let (cx, cy) = (event.client_x(), event.client_y());
 
         if event.source == BlitzWheelSource::Wheel {
@@ -274,9 +279,8 @@ impl WheelGesture {
                 BlitzWheelPhase::Moved => unphased,
                 _ => WheelGesturePhase::Idle,
             };
-            let now = Instant::now();
             let (cx, cy) = (event.client_x(), event.client_y());
-            if !self.is_wheel_burst_active(now, cx, cy) {
+            if !self.is_wheel_burst_active(timestamp, cx, cy) {
                 self.clear_target_latch();
             }
             return (WheelAxes::Both, LatchMode::Wheel);
@@ -378,9 +382,8 @@ fn scroll_latched(
 
     let mut gesture = doc.wheel_gesture;
     if is_wheel {
-        let now = Instant::now();
-        let (_, lx, ly) = gesture.wheel_latch.unwrap_or((now, cx, cy));
-        gesture.wheel_latch = Some((now, lx, ly));
+        let (_, lx, ly) = gesture.wheel_latch.unwrap_or((timestamp, cx, cy));
+        gesture.wheel_latch = Some((timestamp, lx, ly));
     }
     gesture.last_pointer.get_or_insert((cx, cy));
 

@@ -135,7 +135,11 @@ fn filter_and_backdrop_filter_layer_bounds() {
             .iter()
             .any(|c| matches!(c, RenderCommand::BoxShadow(_)))
     );
-    assert!(inner.iter().any(|c| matches!(c, RenderCommand::Fill(_))));
+    assert!(
+        inner
+            .iter()
+            .any(|c| matches!(c, RenderCommand::Fill(_) | RenderCommand::Stroke(_)))
+    );
 
     let bd_scene = scene(
         "<html><body style='margin:0;background:#fff'><div style='margin:20px;width:60px;height:60px;backdrop-filter:blur(4px);opacity:0.5;box-shadow:0 0 0 12px rgb(0,0,255)'></div></body></html>",

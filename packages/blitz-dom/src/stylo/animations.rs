@@ -370,9 +370,6 @@ impl<'a> SetEvents<'a> {
     /// no events, so they are dropped silently.
     fn cancel_all(&mut self, set: &ElementAnimationSet, old_animation_count: usize, now: f64) {
         for animation in &set.animations[..old_animation_count.min(set.animations.len())] {
-            if animation.is_new {
-                continue;
-            }
             let canceled = match animation.state {
                 AnimationState::Finished => false,
                 AnimationState::Canceled => !animation_had_finished(animation, now),

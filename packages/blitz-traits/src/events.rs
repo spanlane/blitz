@@ -9,7 +9,6 @@ use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
 use smol_str::SmolStr;
 
 use crate::NodeId;
-use crate::net::FormData;
 use crate::time::Timestamp;
 
 mod datatransfer;
@@ -229,8 +228,6 @@ pub enum DomEventKind {
     FocusIn,
     FocusOut,
 
-    Submit,
-
     Load,
     Error,
 
@@ -252,16 +249,6 @@ pub enum DomEventKind {
     Submit,
 
     AppleStandardKeybinding,
-
-    AnimationStart,
-    AnimationEnd,
-    AnimationIteration,
-    AnimationCancel,
-
-    TransitionRun,
-    TransitionStart,
-    TransitionEnd,
-    TransitionCancel,
 }
 impl DomEventKind {
     pub fn discriminant(self) -> u8 {
@@ -317,16 +304,6 @@ impl FromStr for DomEventKind {
             "blur" => Ok(Self::Blur),
             "focusin" => Ok(Self::FocusIn),
             "focusout" => Ok(Self::FocusOut),
-            "submit" => Ok(Self::Submit),
-            "animationstart" => Ok(Self::AnimationStart),
-            "animationend" => Ok(Self::AnimationEnd),
-            "animationiteration" => Ok(Self::AnimationIteration),
-            "animationcancel" => Ok(Self::AnimationCancel),
-
-            "transitionrun" => Ok(Self::TransitionRun),
-            "transitionstart" => Ok(Self::TransitionStart),
-            "transitionend" => Ok(Self::TransitionEnd),
-            "transitioncancel" => Ok(Self::TransitionCancel),
             "load" => Ok(Self::Load),
             "error" => Ok(Self::Error),
             "dragenter" => Ok(Self::DragEnter),
@@ -402,8 +379,6 @@ pub enum DomEventData {
     FocusIn(BlitzFocusEvent),
     FocusOut(BlitzFocusEvent),
 
-    Submit(BlitzSubmitEvent),
-
     Load,
     Error,
 
@@ -425,16 +400,6 @@ pub enum DomEventData {
     Submit(BlitzSubmitEvent),
 
     AppleStandardKeybinding(SmolStr),
-
-    AnimationStart(BlitzAnimationEvent),
-    AnimationEnd(BlitzAnimationEvent),
-    AnimationIteration(BlitzAnimationEvent),
-    AnimationCancel(BlitzAnimationEvent),
-
-    TransitionRun(BlitzTransitionEvent),
-    TransitionStart(BlitzTransitionEvent),
-    TransitionEnd(BlitzTransitionEvent),
-    TransitionCancel(BlitzTransitionEvent),
 }
 impl DomEventData {
     pub fn discriminant(&self) -> u8 {
@@ -495,8 +460,6 @@ impl DomEventData {
             Self::FocusIn { .. } => "focusin",
             Self::FocusOut { .. } => "focusout",
 
-            Self::Submit { .. } => "submit",
-
             Self::Load => "load",
             Self::Error => "error",
 
@@ -518,16 +481,6 @@ impl DomEventData {
             Self::Submit { .. } => "submit",
 
             Self::AppleStandardKeybinding { .. } => "applekeybinding",
-
-            Self::AnimationStart { .. } => "animationstart",
-            Self::AnimationEnd { .. } => "animationend",
-            Self::AnimationIteration { .. } => "animationiteration",
-            Self::AnimationCancel { .. } => "animationcancel",
-
-            Self::TransitionRun { .. } => "transitionrun",
-            Self::TransitionStart { .. } => "transitionstart",
-            Self::TransitionEnd { .. } => "transitionend",
-            Self::TransitionCancel { .. } => "transitioncancel",
         }
     }
 
@@ -579,8 +532,6 @@ impl DomEventData {
             Self::FocusIn { .. } => DomEventKind::FocusIn,
             Self::FocusOut { .. } => DomEventKind::FocusOut,
 
-            Self::Submit { .. } => DomEventKind::Submit,
-
             Self::Load => DomEventKind::Load,
             Self::Error => DomEventKind::Error,
 
@@ -602,16 +553,6 @@ impl DomEventData {
             Self::Submit { .. } => DomEventKind::Submit,
 
             Self::AppleStandardKeybinding { .. } => DomEventKind::AppleStandardKeybinding,
-
-            Self::AnimationStart { .. } => DomEventKind::AnimationStart,
-            Self::AnimationEnd { .. } => DomEventKind::AnimationEnd,
-            Self::AnimationIteration { .. } => DomEventKind::AnimationIteration,
-            Self::AnimationCancel { .. } => DomEventKind::AnimationCancel,
-
-            Self::TransitionRun { .. } => DomEventKind::TransitionRun,
-            Self::TransitionStart { .. } => DomEventKind::TransitionStart,
-            Self::TransitionEnd { .. } => DomEventKind::TransitionEnd,
-            Self::TransitionCancel { .. } => DomEventKind::TransitionCancel,
         }
     }
 
@@ -663,8 +604,6 @@ impl DomEventData {
             Self::FocusIn { .. } => false,
             Self::FocusOut { .. } => false,
 
-            Self::Submit { .. } => true,
-
             Self::Load => false,
             Self::Error => false,
 
@@ -686,15 +625,6 @@ impl DomEventData {
             Self::Submit { .. } => true,
 
             Self::AppleStandardKeybinding { .. } => true,
-
-            Self::AnimationStart { .. }
-            | Self::AnimationEnd { .. }
-            | Self::AnimationIteration { .. }
-            | Self::AnimationCancel { .. }
-            | Self::TransitionRun { .. }
-            | Self::TransitionStart { .. }
-            | Self::TransitionEnd { .. }
-            | Self::TransitionCancel { .. } => false,
         }
     }
 
@@ -746,8 +676,6 @@ impl DomEventData {
             Self::FocusIn { .. } => true,
             Self::FocusOut { .. } => true,
 
-            Self::Submit { .. } => true,
-
             Self::Load => false,
             Self::Error => false,
 
@@ -769,15 +697,6 @@ impl DomEventData {
             Self::Submit { .. } => true,
 
             Self::AppleStandardKeybinding { .. } => false,
-
-            Self::AnimationStart { .. }
-            | Self::AnimationEnd { .. }
-            | Self::AnimationIteration { .. }
-            | Self::AnimationCancel { .. }
-            | Self::TransitionRun { .. }
-            | Self::TransitionStart { .. }
-            | Self::TransitionEnd { .. }
-            | Self::TransitionCancel { .. } => true,
         }
     }
 }
@@ -1379,20 +1298,6 @@ pub struct BlitzSubmitEvent {
 #[derive(Clone, Debug)]
 pub struct BlitzFocusEvent;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct BlitzAnimationEvent {
-    pub animation_name: String,
-    pub elapsed_time: f32,
-    pub pseudo_element: SmolStr,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BlitzTransitionEvent {
-    pub property_name: String,
-    pub elapsed_time: f32,
-    pub pseudo_element: SmolStr,
-}
-
 /// Copy of Winit IME event to avoid lower-level Blitz crates depending on winit
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BlitzImeEvent {
@@ -1504,12 +1409,12 @@ mod tests {
         let anim_payload = BlitzAnimationEvent {
             animation_name: "test-animation".to_string(),
             elapsed_time: 1.25,
-            pseudo_element: SmolStr::new("::before"),
+            pseudo_element: "::before".to_string(),
         };
         let trans_payload = BlitzTransitionEvent {
             property_name: "opacity".to_string(),
             elapsed_time: 0.5,
-            pseudo_element: SmolStr::default(),
+            pseudo_element: String::new(),
         };
 
         let cases = [
@@ -1642,10 +1547,7 @@ mod tests {
 
     #[test]
     fn submit_event_metadata_and_discriminants() {
-        let submit = DomEventData::Submit(BlitzSubmitEvent {
-            submitter: None,
-            entries: FormData::new(),
-        });
+        let submit = DomEventData::Submit(BlitzSubmitEvent { submitter: None });
 
         assert_eq!(submit.name(), "submit");
         assert_eq!(submit.kind(), DomEventKind::Submit);

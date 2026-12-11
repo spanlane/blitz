@@ -628,6 +628,7 @@ pub(crate) fn handle_pointerup(
             MouseEventButton::Auxiliary | MouseEventButton::Fourth | MouseEventButton::Fifth => {
                 doc.queue_ua_event(click_target, DomEventData::AuxClick(event.clone()), timestamp);
             }
+            MouseEventButton::None => {}
         }
     }
 }

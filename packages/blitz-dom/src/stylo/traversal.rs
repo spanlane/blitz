@@ -27,7 +27,6 @@ use style::{
     traversal::{DomTraversal, recalc_style_at, resolve_style},
     traversal_flags::TraversalFlags,
 };
-use style_traits::values::ToCss as _;
 
 use super::animations::AnimationDriver;
 use super::dom::BlitzNode;
@@ -43,7 +42,7 @@ impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
         style::thread_state::enter(ThreadState::LAYOUT);
 
-        let guard = &self.guard;
+        let guard = self.guard.clone();
         let guards = StylesheetGuards {
             author: &guard.read(),
             ua_or_user: &guard.read(),
@@ -299,7 +298,7 @@ impl crate::document::BaseDocument {
 
         style::thread_state::enter(ThreadState::LAYOUT);
 
-        let guard = &self.guard;
+        let guard = self.guard.clone();
         let guards = StylesheetGuards {
             author: &guard.read(),
             ua_or_user: &guard.read(),

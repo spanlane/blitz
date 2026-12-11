@@ -11,7 +11,7 @@ use style::values::computed::Overflow;
 use style::values::specified::box_::DisplayInside;
 use stylo_taffy::CopyStyleGetters;
 
-use crate::events::{DragMode, WheelGesture};
+use crate::events::DragMode;
 use crate::util::Point;
 use crate::{BaseDocument, Node};
 

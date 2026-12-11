@@ -1025,7 +1025,7 @@ mod tests {
         let mut input = TextInputData::new(false);
         input.set_text(&mut font_ctx, &mut layout_ctx, "hello world");
         // Move caret to end via Cmd+ArrowRight
-        input.apply_keypress_event(
+        input.apply_keydown_event(
             &mut font_ctx,
             &mut layout_ctx,
             &shell,
@@ -1052,7 +1052,7 @@ mod tests {
             Some(GeneratedTextInputEvent::Input)
         );
         assert_eq!(
-            input.apply_keypress_event(
+            input.apply_keydown_event(
                 &mut font_ctx,
                 &mut layout_ctx,
                 &shell,
@@ -1082,7 +1082,7 @@ mod tests {
             Some(GeneratedTextInputEvent::Select)
         );
         assert_eq!(
-            input.apply_keypress_event(
+            input.apply_keydown_event(
                 &mut font_ctx,
                 &mut layout_ctx,
                 &shell,
@@ -1110,7 +1110,7 @@ mod tests {
             Some(GeneratedTextInputEvent::Input)
         );
         assert_eq!(
-            input.apply_keypress_event(
+            input.apply_keydown_event(
                 &mut font_ctx,
                 &mut layout_ctx,
                 &shell,
@@ -1131,7 +1131,7 @@ mod tests {
 
         // 3. Korean layout physical Cmd+A (`Key::Character("ㅁ")`, `Code::KeyA`, `Modifiers::META`) + Cmd+Backspace
         assert_eq!(
-            input.apply_keypress_event(
+            input.apply_keydown_event(
                 &mut font_ctx,
                 &mut layout_ctx,
                 &shell,
@@ -1149,7 +1149,7 @@ mod tests {
             Some(GeneratedTextInputEvent::Select)
         );
         assert_eq!(
-            input.apply_keypress_event(
+            input.apply_keydown_event(
                 &mut font_ctx,
                 &mut layout_ctx,
                 &shell,

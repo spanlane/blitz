@@ -935,48 +935,6 @@ impl InteractionLocation for NativeWheelData {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct NativeAnimationData(pub(crate) BlitzAnimationEvent);
-
-impl HasAnimationData for NativeAnimationData {
-    fn as_any(&self) -> &dyn Any {
-        self as &dyn Any
-    }
-
-    fn animation_name(&self) -> String {
-        self.0.animation_name.clone()
-    }
-
-    fn pseudo_element(&self) -> String {
-        self.0.pseudo_element.to_string()
-    }
-
-    fn elapsed_time(&self) -> f32 {
-        self.0.elapsed_time
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct NativeTransitionData(pub(crate) BlitzTransitionEvent);
-
-impl HasTransitionData for NativeTransitionData {
-    fn as_any(&self) -> &dyn Any {
-        self as &dyn Any
-    }
-
-    fn property_name(&self) -> String {
-        self.0.property_name.clone()
-    }
-
-    fn pseudo_element(&self) -> String {
-        self.0.pseudo_element.to_string()
-    }
-
-    fn elapsed_time(&self) -> f32 {
-        self.0.elapsed_time
-    }
-}
-
 pub fn synthetic_click_event(node: &Node, modifiers: Modifiers) -> Box<dyn Any> {
     Box::new(NativePointerData::new(
         node.synthetic_click_event_data(modifiers),

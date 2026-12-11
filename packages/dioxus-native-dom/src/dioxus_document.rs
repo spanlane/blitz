@@ -415,20 +415,6 @@ impl EventHandler for DioxusEventHandler<'_> {
             // AppleStandardKeybinding events are not exposed to script
             DomEventData::AppleStandardKeybinding(_) => None,
 
-            DomEventData::AnimationStart(e)
-            | DomEventData::AnimationEnd(e)
-            | DomEventData::AnimationIteration(e)
-            | DomEventData::AnimationCancel(e) => {
-                Some(wrap_event_data(NativeAnimationData(e.clone())))
-            }
-
-            DomEventData::TransitionRun(e)
-            | DomEventData::TransitionStart(e)
-            | DomEventData::TransitionEnd(e)
-            | DomEventData::TransitionCancel(e) => {
-                Some(wrap_event_data(NativeTransitionData(e.clone())))
-            }
-
             DomEventData::DragEnter(devent)
             | DomEventData::DragOver(devent)
             | DomEventData::DragLeave(devent)
@@ -1239,9 +1225,9 @@ mod tests {
         doc.resolve_and_settle(Timestamp::ZERO, None);
         assert!(log.0.borrow().is_empty());
 
-        // Resolve at t=0.1: transition finishes and dispatches ontransitionend in-frame
+        // Resolve at t=0.15 (past 0.1s f32 duration): transition finishes and dispatches ontransitionend in-frame
         doc.resolve_and_settle(
-            Timestamp::from_duration(std::time::Duration::from_secs_f64(0.1)),
+            Timestamp::from_duration(std::time::Duration::from_secs_f64(0.15)),
             None,
         );
 
