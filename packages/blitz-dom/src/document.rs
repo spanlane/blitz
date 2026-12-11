@@ -202,7 +202,7 @@ pub trait Document: Any + 'static {
 
             has_pending_events = {
                 let mut inner = self.inner_mut();
-                inner.resolve_at_frame_time();
+                inner.resolve_frame_settle_pass();
                 inner.has_pending_events()
             };
             settle_passes += 1;
@@ -420,6 +420,8 @@ pub struct BaseDocument {
     // TODO: collapse animating state into a bitflags
     /// Whether there are active CSS animations/transitions (so we should re-render every frame)
     pub(crate) has_active_animations: bool,
+    pub(crate) deferred_animation_anchor_time: Option<f64>,
+    pub(crate) in_measurement_probe: bool,
     /// Whether there is a `<canvas>` element in the DOM (so we should re-render every frame)
     pub(crate) has_canvas: bool,
     /// Whether there are subdocuments that are animating (so we should re-render every frame)
@@ -629,6 +631,8 @@ impl BaseDocument {
             keyboard_active_node_id: None,
             mousedown_node_id: None,
             has_active_animations: false,
+            deferred_animation_anchor_time: None,
+            in_measurement_probe: false,
             subdoc_is_animating: false,
             has_canvas: false,
             sub_document_nodes: HashSet::new(),
@@ -5485,6 +5489,180 @@ mod animation_tests {
         assert!(!doc.node_has_animating_transform(translate_btn));
         assert!(!doc.node_has_animating_transform(kf_transform));
         assert!(!doc.node_has_animating_transform(kf_opacity));
+    }
+
+    #[test]
+    fn resolve_at_frame_time_reanchors_pending_animations_after_idle_gap() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
+            r#"
+            @keyframes fade {
+                from { opacity: 0.2; }
+                to { opacity: 1.0; }
+            }
+            #anim {
+                opacity: 1.0;
+            }
+            #anim[data-run="true"] {
+                animation: fade 200ms linear forwards;
+            }
+            #trans {
+                height: 100px;
+                transition: height 200ms linear;
+            }
+            #trans[data-closed="true"] {
+                height: 0px;
+            }
+            "#,
+        ));
+
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![]);
+        let anim_id = mutator.create_element(
+            qual_name!("div", html),
+            vec![Attribute {
+                name: qual_name!("id"),
+                value: "anim".to_string(),
+            }],
+        );
+        let trans_id = mutator.create_element(
+            qual_name!("div", html),
+            vec![Attribute {
+                name: qual_name!("id"),
+                value: "trans".to_string(),
+            }],
+        );
+        mutator.append_children(body, &[anim_id, trans_id]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve_frame(Timestamp::ZERO);
+
+        // Mutate after an idle gap (before the next real frame at 500ms) and run two
+        // measurement probes via `resolve_at_frame_time()` inside probe mode.
+        {
+            let mut mutator = doc.mutate();
+            mutator.set_attribute(
+                anim_id,
+                markup5ever::QualName::new(None, markup5ever::ns!(), LocalName::from("data-run")),
+                "true",
+            );
+            mutator.set_attribute(
+                trans_id,
+                markup5ever::QualName::new(
+                    None,
+                    markup5ever::ns!(),
+                    LocalName::from("data-closed"),
+                ),
+                "true",
+            );
+        }
+        doc.in_measurement_probe = true;
+        doc.resolve_at_frame_time();
+        doc.resolve_at_frame_time();
+        doc.in_measurement_probe = false;
+        assert!(
+            !doc.has_pending_events(),
+            "measurement-probe resolve_at_frame_time must not emit animation events"
+        );
+
+        // Next real frame arrives 500ms later (> 200ms duration). Both animations must be
+        // re-anchored to 500ms so they start Running instead of finishing on frame 0.
+        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_millis(
+            500,
+        )));
+        assert!(
+            doc.has_active_animations(anim_id),
+            "keyframe animation must be active at 500ms after idle-gap re-anchoring"
+        );
+        assert!(
+            doc.has_active_animations(trans_id),
+            "transition must be active at 500ms after idle-gap re-anchoring"
+        );
+        let mut emitted = Vec::new();
+        while let Some(ev) = doc.pop_pending_event() {
+            emitted.push(ev.data);
+        }
+        assert!(
+            !emitted.iter().any(|ev| matches!(
+                ev,
+                DomEventData::AnimationEnd(_) | DomEventData::TransitionEnd(_)
+            )),
+            "neither animation nor transition may finish on frame 0 after idle gap"
+        );
+
+        // At 600ms (100ms elapsed): still running. At 750ms (250ms elapsed): finished.
+        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_millis(
+            600,
+        )));
+        assert!(doc.has_active_animations(anim_id));
+        assert!(doc.has_active_animations(trans_id));
+
+        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_millis(
+            750,
+        )));
+        assert!(!doc.has_active_animations(anim_id));
+        assert!(!doc.has_active_animations(trans_id));
+    }
+
+    #[test]
+    fn resolve_at_frame_time_defers_resize_observer_side_effects() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![]);
+        let box_id = mutator.create_element(
+            qual_name!("div", html),
+            vec![Attribute {
+                name: qual_name!("style"),
+                value: "width: 100px; height: 40px;".to_string(),
+            }],
+        );
+        mutator.append_children(body, &[box_id]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.observe_resize(box_id);
+        doc.resolve_frame(Timestamp::ZERO);
+        // Drain initial ResizeObserver notification.
+        let _ = doc.pending_events.pop();
+        assert!(!doc.has_pending_events());
+
+        // Transient style probe: resize to 120px, resolve_at_frame_time, restore 40px.
+        doc.mutate().set_attribute(
+            box_id,
+            qual_name!("style"),
+            "width: 100px; height: 120px;",
+        );
+        doc.resolve_at_frame_time();
+        assert!(
+            !doc.has_pending_events(),
+            "transient resolve_at_frame_time probe must not queue ResizeObserver events"
+        );
+        doc.mutate().set_attribute(
+            box_id,
+            qual_name!("style"),
+            "width: 100px; height: 40px;",
+        );
+        doc.resolve_at_frame_time();
+        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_millis(
+            16,
+        )));
+        assert!(
+            !doc.has_pending_events(),
+            "restored size at next resolve_frame must not emit spurious ResizeObserver events"
+        );
     }
 }
 

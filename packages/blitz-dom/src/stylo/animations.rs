@@ -47,7 +47,12 @@ impl AnimationDriver {
 
     /// Run before the style traversal: mark actively animating nodes as dirty, and advance the
     /// state of their animations and transitions, collecting the events for the changes.
-    pub(super) fn advance(&mut self, animations: &DocumentAnimationSet, nodes: &mut NodeTree) {
+    pub(super) fn advance(
+        &mut self,
+        animations: &DocumentAnimationSet,
+        nodes: &mut NodeTree,
+        deferred_delta: Option<f64>,
+    ) {
         let Self {
             now,
             timestamp,
@@ -83,13 +88,23 @@ impl AnimationDriver {
                 nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
             }
 
-            if !set.animations.is_empty() {
-                animation_counts.insert(key.clone(), set.animations.len());
+            let committed_animation_count = set.animations.iter().filter(|a| !a.is_new).count();
+            if committed_animation_count > 0 {
+                animation_counts.insert(key.clone(), committed_animation_count);
             }
 
             let mut set_events = SetEvents::new(key, timestamp, events);
 
             for animation in set.animations.iter_mut() {
+                if animation.is_new {
+                    if let Some(delta) = deferred_delta {
+                        animation.started_at += delta;
+                    }
+                    // Defer promotion and `AnimationStart` to `finish` so animations created
+                    // during a measurement probe start in sync with this real frame.
+                    continue;
+                }
+
                 // Stylo doesn't use the start time of a paused animation. Keep it at what it
                 // would be if the animation was running, so that it is still meaningful if
                 // the animation is canceled (which loses how far through it was paused).
@@ -117,6 +132,13 @@ impl AnimationDriver {
             }
 
             for transition in set.transitions.iter_mut() {
+                if transition.is_new {
+                    if let Some(delta) = deferred_delta {
+                        transition.start_time += delta;
+                    }
+                    continue;
+                }
+
                 if transition.state == AnimationState::Pending && transition.start_time <= now {
                     transition.state = AnimationState::Running;
                     set_events.transition_start(transition);
@@ -348,6 +370,9 @@ impl<'a> SetEvents<'a> {
     /// no events, so they are dropped silently.
     fn cancel_all(&mut self, set: &ElementAnimationSet, old_animation_count: usize, now: f64) {
         for animation in &set.animations[..old_animation_count.min(set.animations.len())] {
+            if animation.is_new {
+                continue;
+            }
             let canceled = match animation.state {
                 AnimationState::Finished => false,
                 AnimationState::Canceled => !animation_had_finished(animation, now),

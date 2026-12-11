@@ -44,7 +44,13 @@ impl BaseDocument {
     /// Embedders should call this once per frame, before painting it.
     pub fn resolve_frame(&mut self, now: Timestamp) {
         self.set_frame_time(now);
-        self.resolve_at_frame_time();
+        self.resolve_inner(true);
+    }
+
+    /// Resolve a settle pass within the active frame (running frame-lifecycle
+    /// observers and hover/scroll reconciliation without advancing `frame_time`).
+    pub(crate) fn resolve_frame_settle_pass(&mut self) {
+        self.resolve_inner(true);
     }
 
     /// Resolve the document's first frame, at its [`time_origin`](Self::time_origin).
@@ -59,11 +65,16 @@ impl BaseDocument {
         self.resolve_frame(self.time_origin);
     }
 
-    /// Restyle and relayout the tree without advancing time: animations are sampled at the
-    /// time of the current frame (as set by [`set_frame_time`](Self::set_frame_time)), so that
-    /// style and layout queries made between frames see the same animation state as the
-    /// frame's paint.
+    /// Restyle and relayout the tree without advancing time or running frame-lifecycle
+    /// side effects (scroll animations, `scrollend`, `ResizeObserver`, hover refresh,
+    /// caret blink, sub-document frames). When called inside a measurement probe
+    /// (`with_node_animations_suspended`), newly created sibling animations stay pending
+    /// until the next [`resolve_frame`](Self::resolve_frame) commits their start time.
     pub fn resolve_at_frame_time(&mut self) {
+        self.resolve_inner(false);
+    }
+
+    fn resolve_inner(&mut self, is_frame_step: bool) {
         let current_time_for_animations = self.animation_time();
         if self.root_node().first_element_child().is_none() {
             #[cfg(feature = "tracing")]
@@ -96,13 +107,15 @@ impl BaseDocument {
             self.pending_critical_resources.len()
         );
 
-        self.resolve_scroll_animation();
-        self.wheel_gesture.resolve_end(self.frame_time);
+        if is_frame_step {
+            self.resolve_scroll_animation();
+            self.wheel_gesture.resolve_end(self.frame_time);
 
-        // Resolve overlay scrollbar opacities for this frame, dropping entries whose
-        // fade-out has finished (which also sheds entries for removed nodes).
-        let now = self.frame_time();
-        self.scrollbar_activity.retain(|_, fade| fade.advance(now));
+            // Resolve overlay scrollbar opacities for this frame, dropping entries whose
+            // fade-out has finished (which also sheds entries for removed nodes).
+            let now = self.frame_time();
+            self.scrollbar_activity.retain(|_, fade| fade.advance(now));
+        }
 
         debug_timer!(timer, feature = "log-phase-times");
 
@@ -111,7 +124,11 @@ impl BaseDocument {
         self.flush_pending_device_changes();
 
         // we need to resolve stylist first since it will need to drive our layout bits
-        self.resolve_stylist(current_time_for_animations);
+        if is_frame_step || !self.in_measurement_probe {
+            self.resolve_stylist(current_time_for_animations);
+        } else {
+            self.resolve_stylist_at_frame_time(current_time_for_animations);
+        }
         timer.record_time("style");
 
         let Some(root_node) = self.try_root_element() else {
@@ -149,9 +166,11 @@ impl BaseDocument {
         // Next we resolve layout with the data resolved by stlist
         self.resolve_layout();
         self.clamp_viewport_scroll();
-        self.clamp_scroll_animation();
-        self.queue_scrollend_events();
-        self.check_resize_observers();
+        if is_frame_step {
+            self.clamp_scroll_animation();
+            self.queue_scrollend_events();
+            self.check_resize_observers();
+        }
         timer.record_time("layout");
         self.nodes.bump_geometry_generation();
 
@@ -173,48 +192,50 @@ impl BaseDocument {
         self.clear_damage_and_dirty_flags(doc_node_id);
         timer.record_time("c_damage");
 
-        // Re-resolve the hover node from the pointer position against the fresh
-        // layout. This must run *after* the damage/dirty flags are cleared
-        // above, so that the restyle hint and ancestor `dirty_descendants`
-        // flags set by any resulting hover change survive into the next resolve
-        // pass (the clearing loop would otherwise wipe them). Any resulting
-        // restyle is picked up on the next resolve pass; a redraw is requested
-        // if the hovered node actually changes.
-        self.refresh_hover();
-        if let Some(kb_id) = self.keyboard_active_node_id
-            && (!self.is_node_displayed(kb_id) || self.is_form_control_disabled(kb_id))
-        {
-            self.clear_keyboard_active_node();
-        }
-        self.resolve_caret_blink(current_time_for_animations);
-
-        let mut subdoc_is_animating = false;
-        for &node_id in &self.sub_document_nodes {
-            let node = &mut self.nodes[node_id];
-            let size = node.final_layout().size;
-            if let Some(mut sub_doc) = node.subdoc_mut().map(|doc| doc.inner_mut()) {
-                // Set viewport
-                // viewport_mut handles change detection. So we just unconditionally set the values;
-                let mut sub_viewport = sub_doc.viewport_mut();
-                sub_viewport.hidpi_scale = self.viewport.hidpi_scale;
-                sub_viewport.zoom = self.viewport.zoom;
-                sub_viewport.color_scheme = self.viewport.color_scheme;
-
-                let viewport_scale = self.viewport.scale();
-                sub_viewport.window_size = (
-                    (size.width * viewport_scale) as u32,
-                    (size.height * viewport_scale) as u32,
-                );
-                drop(sub_viewport);
-
-                // Sub-documents share the embedder's clock
-                sub_doc.resolve_frame(self.frame_time);
-
-                subdoc_is_animating |= sub_doc.is_animating();
+        if is_frame_step {
+            // Re-resolve the hover node from the pointer position against the fresh
+            // layout. This must run *after* the damage/dirty flags are cleared
+            // above, so that the restyle hint and ancestor `dirty_descendants`
+            // flags set by any resulting hover change survive into the next resolve
+            // pass (the clearing loop would otherwise wipe them). Any resulting
+            // restyle is picked up on the next resolve pass; a redraw is requested
+            // if the hovered node actually changes.
+            self.refresh_hover();
+            if let Some(kb_id) = self.keyboard_active_node_id
+                && (!self.is_node_displayed(kb_id) || self.is_form_control_disabled(kb_id))
+            {
+                self.clear_keyboard_active_node();
             }
+            self.resolve_caret_blink(current_time_for_animations);
+
+            let mut subdoc_is_animating = false;
+            for &node_id in &self.sub_document_nodes {
+                let node = &mut self.nodes[node_id];
+                let size = node.final_layout().size;
+                if let Some(mut sub_doc) = node.subdoc_mut().map(|doc| doc.inner_mut()) {
+                    // Set viewport
+                    // viewport_mut handles change detection. So we just unconditionally set the values;
+                    let mut sub_viewport = sub_doc.viewport_mut();
+                    sub_viewport.hidpi_scale = self.viewport.hidpi_scale;
+                    sub_viewport.zoom = self.viewport.zoom;
+                    sub_viewport.color_scheme = self.viewport.color_scheme;
+
+                    let viewport_scale = self.viewport.scale();
+                    sub_viewport.window_size = (
+                        (size.width * viewport_scale) as u32,
+                        (size.height * viewport_scale) as u32,
+                    );
+                    drop(sub_viewport);
+
+                    // Sub-documents share the embedder's clock
+                    sub_doc.resolve_frame(self.frame_time);
+
+                    subdoc_is_animating |= sub_doc.is_animating();
+                }
+            }
+            self.subdoc_is_animating = subdoc_is_animating;
+            timer.record_time("subdocs");
         }
-        self.subdoc_is_animating = subdoc_is_animating;
-        timer.record_time("subdocs");
 
         timer.print_times(&format!("Resolve({}): ", self.id()));
     }
