@@ -3,6 +3,7 @@
 use blitz_traits::node_id::NodeId;
 use blitz_traits::time::Timestamp;
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 
 use debug_timer::debug_timer;
 use kurbo::{Affine, Rect};
@@ -19,6 +20,7 @@ thread_local! {
     static INLINE_SCRATCH: RefCell<Option<Box<parley_web::InlineBuilderScratch>>> = const { RefCell::new(None) };
 }
 
+use style::invalidation::element::restyle_hints::RestyleHint;
 use taffy::AvailableSpace;
 
 use crate::{
@@ -72,6 +74,77 @@ impl BaseDocument {
     /// until the next [`resolve_frame`](Self::resolve_frame) commits their start time.
     pub fn resolve_at_frame_time(&mut self) {
         self.resolve_inner(false);
+    }
+
+    /// Temporarily suspend all CSS animations and transitions stored on `node_id`
+    /// (including its pseudo-elements) while running `f`, leaving every other node's
+    /// animations untouched, and restore them afterward.
+    ///
+    /// While `f` runs, [`Self::resolve_at_frame_time`] operates in measurement-probe mode
+    /// (re-anchoring newly triggered sibling animations on the next [`Self::resolve_frame`]
+    /// and emitting zero animation events).
+    pub fn with_node_animations_suspended<R>(
+        &mut self,
+        node_id: NodeId,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev_probe = std::mem::replace(&mut self.in_measurement_probe, true);
+        let Some(opaque) = self.nodes.get(node_id).map(|node| node.opaque()) else {
+            let result = f(self);
+            self.in_measurement_probe = prev_probe;
+            return result;
+        };
+
+        let suspended: Vec<_> = {
+            let mut sets = self.animations.sets.write();
+            let keys: Vec<_> = sets
+                .keys()
+                .filter(|key| key.node == opaque)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| sets.remove(&key).map(|set| (key, set)))
+                .collect()
+        };
+
+        let prev_may_have_animations = self
+            .nodes
+            .get(node_id)
+            .and_then(|node| node.element_data())
+            .map(|el| el.may_have_animations.swap(false, Ordering::Relaxed))
+            .unwrap_or(false);
+
+        if !suspended.is_empty()
+            && let Some(node) = self.nodes.get_mut(node_id)
+        {
+            node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
+        }
+
+        let result = f(self);
+        self.in_measurement_probe = prev_probe;
+
+        if !suspended.is_empty() {
+            let mut sets = self.animations.sets.write();
+            sets.retain(|key, _| key.node != opaque);
+            for (key, set) in suspended {
+                sets.insert(key, set);
+            }
+            drop(sets);
+
+            if let Some(node) = self.nodes.get_mut(node_id) {
+                if let Some(el) = node.element_data() {
+                    el.may_have_animations.store(true, Ordering::Relaxed);
+                }
+                node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            }
+        } else if prev_may_have_animations
+            && let Some(node) = self.nodes.get(node_id)
+            && let Some(el) = node.element_data()
+        {
+            el.may_have_animations.store(true, Ordering::Relaxed);
+        }
+
+        result
     }
 
     fn resolve_inner(&mut self, is_frame_step: bool) {
