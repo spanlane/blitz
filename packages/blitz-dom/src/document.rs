@@ -839,7 +839,8 @@ impl BaseDocument {
     /// in which case `node_id` is queued for it. Callers check `image_cache` first.
     pub(crate) fn fetch_image(&mut self, url: url::Url, node_id: NodeId, image_type: ImageType) {
         let waiting = (node_id, image_type);
-        if let Some(waiting_list) = self.pending_images.get_mut(url.as_str()) {
+        let request_url = url.as_str().to_string();
+        if let Some(waiting_list) = self.pending_images.get_mut(&request_url) {
             #[cfg(feature = "tracing")]
             tracing::info!("Image {url} already pending, queueing node {node_id}");
             if !waiting_list.contains(&waiting) {
@@ -851,7 +852,7 @@ impl BaseDocument {
         #[cfg(feature = "tracing")]
         tracing::info!("Fetching image {url}");
         self.pending_images
-            .insert(url.as_str().to_string(), vec![waiting]);
+            .insert(request_url.clone(), vec![waiting]);
         let mut request = self.build_request(url);
         request.headers.insert(
             http::header::ACCEPT,
@@ -865,7 +866,7 @@ impl BaseDocument {
                 self.id(),
                 None, // Don't pass node_id, we'll handle it via pending_images
                 self.shell_provider.clone(),
-                ImageHandler::new(image_type, self.font_ctx.clone()),
+                ImageHandler::with_request_url(image_type, self.font_ctx.clone(), request_url),
             ),
         );
     }
@@ -1808,11 +1809,11 @@ impl BaseDocument {
         let resource = match res.result {
             Ok(resource) => resource,
             Err(err) => {
-                if let Some(url) = res.resolved_url.as_ref() {
+                if let Some(url) = res.request_url.as_deref().or(res.resolved_url.as_deref()) {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
-                        url = url.as_str(),
+                        url = url,
                         waiting_nodes = waiting_nodes.len(),
                         error = err.as_str(),
                         "Resource load failed"
@@ -1862,22 +1863,24 @@ impl BaseDocument {
                 // Create the ImageData and cache it
                 let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
 
-                let Some(url) = res.resolved_url.as_ref() else {
+                let Some(request_url) = res.request_url.as_deref().or(res.resolved_url.as_deref())
+                else {
                     return;
                 };
 
-                self.apply_loaded_image(url, image);
+                self.apply_loaded_image(request_url, res.resolved_url.as_deref(), image);
             }
             #[cfg(feature = "svg")]
             Resource::Svg(_kind, svg) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Svg(svg);
 
-                let Some(url) = res.resolved_url.as_ref() else {
+                let Some(request_url) = res.request_url.as_deref().or(res.resolved_url.as_deref())
+                else {
                     return;
                 };
 
-                self.apply_loaded_image(url, image);
+                self.apply_loaded_image(request_url, res.resolved_url.as_deref(), image);
             }
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {
@@ -1936,24 +1939,37 @@ impl BaseDocument {
 
     /// Cache a loaded image and apply it to all nodes waiting on it
     /// (`<img>` elements, `background-image` layers and `mask-image` layers).
-    fn apply_loaded_image(&mut self, url: &str, image: ImageData) {
-        // Get all nodes waiting for this image
-        let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+    fn apply_loaded_image(
+        &mut self,
+        request_url: &str,
+        resolved_url: Option<&str>,
+        image: ImageData,
+    ) {
+        // Get all nodes waiting for this image (keyed by the pre-redirect request URL)
+        let waiting_nodes = self.pending_images.remove(request_url).unwrap_or_default();
 
         #[cfg(feature = "tracing")]
         tracing::info!(
-            "Image {url} loaded, applying to {} nodes",
+            "Image {request_url} loaded, applying to {} nodes",
             waiting_nodes.len()
         );
 
-        // Cache the image
-        self.image_cache.insert(url.to_string(), image.clone());
+        // Cache the image under the requested URL and, if redirected, under the final
+        // resolved URL as well so direct hits reuse the decoded image.
+        self.image_cache
+            .insert(request_url.to_string(), image.clone());
+        if let Some(final_url) = resolved_url
+            && final_url != request_url
+        {
+            self.image_cache
+                .insert(final_url.to_string(), image.clone());
+        }
 
         // Apply to all waiting nodes
         for (node_id, image_type) in waiting_nodes {
             let is_current = self
                 .resolved_image_src(node_id)
-                .is_some_and(|src| src.as_str() == url);
+                .is_some_and(|src| src.as_str() == request_url);
             let Some(node) = self.get_node_mut(node_id) else {
                 continue;
             };
@@ -5175,6 +5191,7 @@ mod font_face_override_tests {
         let response = ResourceLoadResponse {
             request_id: 0,
             node_id: None,
+            request_url: None,
             resolved_url: Some(String::from("test://aliased-family")),
             result: Ok(Resource::Font(
                 blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),
@@ -6791,5 +6808,207 @@ mod user_select_tests {
         if let Some(cursor) = explicit_cursor {
             assert_eq!(cursor, CursorIcon::Text);
         }
+    }
+}
+
+#[cfg(test)]
+mod redirected_image_tests {
+    use super::*;
+    use crate::{Attribute, qual_name};
+    use blitz_traits::net::{Bytes, NetHandler};
+    use blitz_traits::shell::ColorScheme;
+
+    const REQUEST_URL: &str = "https://github.com/shadcn.png";
+    const FINAL_URL: &str = "https://avatars.githubusercontent.com/u/124599?v=4";
+
+    struct RedirectingNetProvider {
+        final_url: String,
+        response: Result<Bytes, String>,
+        requested_urls: Mutex<Vec<String>>,
+    }
+
+    impl NetProvider for RedirectingNetProvider {
+        fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+            self.requested_urls
+                .lock()
+                .unwrap()
+                .push(request.url.as_str().to_string());
+            match &self.response {
+                Ok(bytes) => handler.bytes(self.final_url.clone(), bytes.clone()),
+                Err(err) => handler.error(self.final_url.clone(), err.clone()),
+            }
+        }
+    }
+
+    struct CapturingNetProvider {
+        requested_urls: Mutex<Vec<String>>,
+    }
+
+    impl NetProvider for CapturingNetProvider {
+        fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+            self.requested_urls
+                .lock()
+                .unwrap()
+                .push(request.url.as_str().to_string());
+            // Prevent Drop from sending a spurious error response during the test.
+            std::mem::forget(handler);
+        }
+    }
+
+    fn create_img_doc(net_provider: Arc<dyn NetProvider>) -> (BaseDocument, NodeId) {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            base_url: Some("https://example.com/".into()),
+            net_provider: Some(net_provider),
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![]);
+        let img = mutator.create_element(
+            qual_name!("img", html),
+            vec![Attribute {
+                name: qual_name!("src"),
+                value: REQUEST_URL.to_string(),
+            }],
+        );
+        mutator.append_children(body, &[img]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        (doc, img)
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn redirected_image_fetch_resolves_pending_attaches_and_queues_load() {
+        let svg_bytes = Bytes::from_static(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="red"/></svg>"#,
+        );
+        let net = Arc::new(RedirectingNetProvider {
+            final_url: FINAL_URL.to_string(),
+            response: Ok(svg_bytes),
+            requested_urls: Mutex::new(Vec::new()),
+        });
+        let (mut doc, img) = create_img_doc(net.clone());
+
+        assert_eq!(net.requested_urls.lock().unwrap().as_slice(), &[REQUEST_URL]);
+        assert!(doc.pending_images.contains_key(REQUEST_URL));
+
+        doc.handle_messages();
+
+        assert!(
+            doc.pending_images.is_empty(),
+            "pending_images must be cleared after redirected load"
+        );
+        assert!(
+            doc.image_cache.contains_key(REQUEST_URL),
+            "decoded image must be cached under original request_url"
+        );
+        assert!(
+            doc.image_cache.contains_key(FINAL_URL),
+            "decoded image must also be cached under final redirected url"
+        );
+        assert!(
+            matches!(
+                doc.get_node(img)
+                    .unwrap()
+                    .element_data()
+                    .unwrap()
+                    .special_data,
+                SpecialElementData::Image(_)
+            ),
+            "decoded image must be attached to the <img> element"
+        );
+
+        let load_event = doc
+            .pending_events
+            .pop()
+            .expect("expected DomEventData::Load to be queued");
+        assert_eq!(load_event.target, img);
+        assert!(
+            matches!(load_event.data, DomEventData::Load),
+            "expected Load event, got {:?}",
+            load_event.data
+        );
+    }
+
+    #[test]
+    fn redirected_raster_image_response_resolves_pending_attaches_and_queues_load() {
+        let net = Arc::new(CapturingNetProvider {
+            requested_urls: Mutex::new(Vec::new()),
+        });
+        let (mut doc, img) = create_img_doc(net.clone());
+
+        assert_eq!(net.requested_urls.lock().unwrap().as_slice(), &[REQUEST_URL]);
+        assert!(doc.pending_images.contains_key(REQUEST_URL));
+
+        doc.load_resource(ResourceLoadResponse {
+            request_id: 0,
+            node_id: None,
+            request_url: Some(REQUEST_URL.to_string()),
+            resolved_url: Some(FINAL_URL.to_string()),
+            result: Ok(Resource::Image(
+                ImageType::Image,
+                2,
+                2,
+                Arc::new(vec![255u8; 16]),
+            )),
+        });
+
+        assert!(doc.pending_images.is_empty());
+        assert!(doc.image_cache.contains_key(REQUEST_URL));
+        assert!(doc.image_cache.contains_key(FINAL_URL));
+        assert!(matches!(
+            doc.get_node(img)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .special_data,
+            SpecialElementData::Image(ref data) if matches!(**data, ImageData::Raster(_))
+        ));
+
+        let load_event = doc
+            .pending_events
+            .pop()
+            .expect("expected DomEventData::Load to be queued");
+        assert_eq!(load_event.target, img);
+        assert!(matches!(load_event.data, DomEventData::Load));
+    }
+
+    #[test]
+    fn redirected_image_error_clears_pending_and_queues_error() {
+        let net = Arc::new(RedirectingNetProvider {
+            final_url: FINAL_URL.to_string(),
+            response: Err(String::from("404 Not Found")),
+            requested_urls: Mutex::new(Vec::new()),
+        });
+        let (mut doc, img) = create_img_doc(net.clone());
+
+        assert_eq!(net.requested_urls.lock().unwrap().as_slice(), &[REQUEST_URL]);
+        assert!(doc.pending_images.contains_key(REQUEST_URL));
+
+        doc.handle_messages();
+
+        assert!(
+            doc.pending_images.is_empty(),
+            "pending_images must be cleared after redirected error"
+        );
+        assert!(matches!(
+            doc.get_node(img)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .special_data,
+            SpecialElementData::None
+        ));
+
+        let err_event = doc
+            .pending_events
+            .pop()
+            .expect("expected DomEventData::Error to be queued");
+        assert_eq!(err_event.target, img);
+        assert!(matches!(err_event.data, DomEventData::Error));
     }
 }

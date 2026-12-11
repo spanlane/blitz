@@ -107,12 +107,22 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
     }
 
     fn respond(&self, resolved_url: String, result: Result<Resource, String>) {
+        self.respond_with_request_url(None, resolved_url, result);
+    }
+
+    fn respond_with_request_url(
+        &self,
+        request_url: Option<String>,
+        resolved_url: String,
+        result: Result<Resource, String>,
+    ) {
         if self.responded.swap(true, Ao::SeqCst) {
             return;
         }
         let response = ResourceLoadResponse {
             request_id: self.request_id,
             node_id: self.node_id,
+            request_url,
             resolved_url: Some(resolved_url),
             result,
         };
@@ -127,6 +137,7 @@ impl<T: Send + Sync + 'static> Drop for ResourceHandler<T> {
             let response = ResourceLoadResponse {
                 request_id: self.request_id,
                 node_id: self.node_id,
+                request_url: None,
                 resolved_url: None,
                 result: Err(String::from("Resource handler dropped without response")),
             };
@@ -140,6 +151,8 @@ impl<T: Send + Sync + 'static> Drop for ResourceHandler<T> {
 pub struct ResourceLoadResponse {
     pub request_id: usize,
     pub node_id: Option<NodeId>,
+    /// Original pre-redirect URL for the request, when preserved by the handler.
+    pub request_url: Option<String>,
     pub resolved_url: Option<String>,
     pub result: Result<Resource, String>,
 }
@@ -576,24 +589,43 @@ impl NetHandler for ResourceHandler<DocumentSrcHandler> {
 
 pub struct ImageHandler {
     kind: ImageType,
+    /// Original pre-redirect request URL, used so `BaseDocument::pending_images`
+    /// and `resolved_image_src` still match after HTTP 3xx redirects.
+    request_url: Option<String>,
     /// The document's font context, which SVG text uses
     #[cfg_attr(not(feature = "svg"), allow(dead_code))]
     font_ctx: Arc<Mutex<FontContext>>,
 }
 impl ImageHandler {
     pub fn new(kind: ImageType, font_ctx: Arc<Mutex<FontContext>>) -> Self {
-        Self { kind, font_ctx }
+        Self {
+            kind,
+            request_url: None,
+            font_ctx,
+        }
+    }
+
+    pub fn with_request_url(
+        kind: ImageType,
+        font_ctx: Arc<Mutex<FontContext>>,
+        request_url: String,
+    ) -> Self {
+        Self {
+            kind,
+            request_url: Some(request_url),
+            font_ctx,
+        }
     }
 }
 
 impl NetHandler for ResourceHandler<ImageHandler> {
     fn error(self: Box<Self>, url: String, error: String) {
-        self.respond(url, Err(error));
+        self.respond_with_request_url(self.data.request_url.clone(), url, Err(error));
     }
 
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
         let result = self.data.parse(bytes);
-        self.respond(resolved_url, result)
+        self.respond_with_request_url(self.data.request_url.clone(), resolved_url, result)
     }
 }
 
