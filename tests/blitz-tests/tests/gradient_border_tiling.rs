@@ -17,7 +17,7 @@ fn render_html(html: &str, width: u32, height: u32) -> Vec<u8> {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     render_to_buffer::<VelloCpuImageRenderer, _>(
         |scene| paint_scene(scene, doc.as_mut(), 1.0, width, height, 0, 0),
         width,

@@ -10,7 +10,7 @@ use blitz_dom::{
     Document, EventDriver, EventHandler, FocusOptions, FocusSource, QualName, local_name, ns,
 };
 use blitz_test_harness::{Harness, HarnessOptions, key_event};
-use blitz_traits::events::{BlitzImeEvent, DomEvent, EventState, KeyState, UiEvent};
+use blitz_traits::events::{BlitzImeEvent, DomEvent, EventState, KeyState, UiEvent, UiEventData};
 use dioxus_core::prelude::*;
 use keyboard_types::{Key, Modifiers, NamedKey};
 
@@ -425,11 +425,11 @@ fn keydown_upgrades_pointer_focused_element_even_when_prevent_default_is_called(
     {
         let mut doc = harness.base_mut();
         let mut driver = EventDriver::new(&mut *doc, PreventDefaultOnKeyDown);
-        driver.handle_ui_event(UiEvent::KeyDown(key_event(
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::KeyDown(key_event(
             Key::Named(NamedKey::Enter),
             KeyState::Pressed,
             Modifiers::empty(),
-        )));
+        ))));
     }
     harness.pump();
 

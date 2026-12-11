@@ -18,7 +18,7 @@ fn doc(html: &str, scale: f32) -> HtmlDocument {
             ..Default::default()
         },
     );
-    d.resolve(0.0);
+    d.resolve_at_time_origin();
     d
 }
 

@@ -18,8 +18,9 @@ use blitz_traits::{
     events::{
         BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, DomEvent, DomEventData,
         EventDispatchSource, EventState, KeyState, MouseEventButton, MouseEventButtons, Point,
-        PointerCoords, PointerDetails, UiEvent,
+        PointerCoords, PointerDetails, UiEvent, UiEventData,
     },
+    time::Timestamp,
     navigation::{NavigationOptions, NavigationProvider},
     net::{Body, EntryValue},
     shell::{ColorScheme, FileDialogFilter, ShellProvider, Viewport},
@@ -208,7 +209,7 @@ fn make_doc(html: &str) -> (HtmlDocument, Arc<RecordingNav>, Arc<RecordingShell>
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     (doc, nav, shell)
 }
 
@@ -241,58 +242,58 @@ fn make_key(
 }
 
 fn enter_down() -> UiEvent {
-    UiEvent::KeyDown(make_key(
+    UiEvent::untimed(UiEventData::KeyDown(make_key(
         Key::Named(NamedKey::Enter),
         Code::Enter,
         KeyState::Pressed,
         Modifiers::empty(),
         false,
         false,
-    ))
+    )))
 }
 
 fn enter_up() -> UiEvent {
-    UiEvent::KeyUp(make_key(
+    UiEvent::untimed(UiEventData::KeyUp(make_key(
         Key::Named(NamedKey::Enter),
         Code::Enter,
         KeyState::Released,
         Modifiers::empty(),
         false,
         false,
-    ))
+    )))
 }
 
 fn space_down() -> UiEvent {
-    UiEvent::KeyDown(make_key(
+    UiEvent::untimed(UiEventData::KeyDown(make_key(
         Key::Character(" ".to_string()),
         Code::Space,
         KeyState::Pressed,
         Modifiers::empty(),
         false,
         false,
-    ))
+    )))
 }
 
 fn space_up() -> UiEvent {
-    UiEvent::KeyUp(make_key(
+    UiEvent::untimed(UiEventData::KeyUp(make_key(
         Key::Character(" ".to_string()),
         Code::Space,
         KeyState::Released,
         Modifiers::empty(),
         false,
         false,
-    ))
+    )))
 }
 
 fn escape_down() -> UiEvent {
-    UiEvent::KeyDown(make_key(
+    UiEvent::untimed(UiEventData::KeyDown(make_key(
         Key::Named(NamedKey::Escape),
         Code::Escape,
         KeyState::Pressed,
         Modifiers::empty(),
         false,
         false,
-    ))
+    )))
 }
 
 fn tab_down(shift: bool) -> UiEvent {
@@ -301,14 +302,14 @@ fn tab_down(shift: bool) -> UiEvent {
     } else {
         Modifiers::empty()
     };
-    UiEvent::KeyDown(make_key(
+    UiEvent::untimed(UiEventData::KeyDown(make_key(
         Key::Named(NamedKey::Tab),
         Code::Tab,
         KeyState::Pressed,
         mods,
         false,
         false,
-    ))
+    )))
 }
 
 fn drive(doc: &mut HtmlDocument, handler: &mut RecordingHandler, event: UiEvent) {
@@ -319,13 +320,13 @@ fn drive(doc: &mut HtmlDocument, handler: &mut RecordingHandler, event: UiEvent)
 fn press_enter(doc: &mut HtmlDocument, handler: &mut RecordingHandler) {
     drive(doc, handler, enter_down());
     drive(doc, handler, enter_up());
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 }
 
 fn press_space(doc: &mut HtmlDocument, handler: &mut RecordingHandler) {
     drive(doc, handler, space_down());
     drive(doc, handler, space_up());
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 }
 
 fn mouse_event(x: f32, y: f32) -> BlitzPointerEvent {
@@ -572,7 +573,7 @@ fn checkbox_space_toggles_enter_does_not() {
 
     // Space KeyUp dispatches Click + Input and toggles checked state
     drive(&mut doc, &mut h, space_up());
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert!(!state_of(&doc, chk).contains(ElementState::ACTIVE));
     assert!(is_checked(&doc));
     assert!(state_of(&doc, chk).contains(ElementState::CHECKED));
@@ -639,7 +640,7 @@ fn text_input_space_types_enter_submits_form() {
     drive(&mut doc, &mut h, space_down());
     assert!(!state_of(&doc, txt).contains(ElementState::ACTIVE));
     drive(&mut doc, &mut h, space_up());
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let val = doc
         .get_node(txt)
@@ -762,7 +763,7 @@ fn summary_first_child_enter_and_space() {
     );
 
     drive(&mut doc, &mut h, space_up());
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert!(!state_of(&doc, sum).contains(ElementState::ACTIVE));
     assert_eq!(h.clicks_on(sum), 2);
     assert!(
@@ -901,39 +902,39 @@ fn ime_composing_enter_space_ignored() {
         drive(
             &mut doc,
             &mut h,
-            UiEvent::KeyDown(make_key(
+            UiEvent::untimed(UiEventData::KeyDown(make_key(
                 Key::Named(NamedKey::Enter),
                 Code::Enter,
                 KeyState::Pressed,
                 Modifiers::empty(),
                 false,
                 true,
-            )),
+            ))),
         );
         drive(
             &mut doc,
             &mut h,
-            UiEvent::KeyDown(make_key(
+            UiEvent::untimed(UiEventData::KeyDown(make_key(
                 Key::Character(" ".to_string()),
                 Code::Space,
                 KeyState::Pressed,
                 Modifiers::empty(),
                 false,
                 true,
-            )),
+            ))),
         );
         assert!(!state_of(&doc, id).contains(ElementState::ACTIVE));
         drive(
             &mut doc,
             &mut h,
-            UiEvent::KeyUp(make_key(
+            UiEvent::untimed(UiEventData::KeyUp(make_key(
                 Key::Character(" ".to_string()),
                 Code::Space,
                 KeyState::Released,
                 Modifiers::empty(),
                 false,
                 true,
-            )),
+            ))),
         );
     }
     assert_eq!(h.total_clicks(), 0);
@@ -978,14 +979,14 @@ fn enter_modifier_filtering() {
         drive(
             &mut doc,
             &mut h,
-            UiEvent::KeyDown(make_key(
+            UiEvent::untimed(UiEventData::KeyDown(make_key(
                 Key::Named(NamedKey::Enter),
                 Code::Enter,
                 KeyState::Pressed,
                 blocked_mod,
                 false,
                 false,
-            )),
+            ))),
         );
         assert_eq!(
             h.clicks_on(btn),
@@ -997,14 +998,14 @@ fn enter_modifier_filtering() {
     drive(
         &mut doc,
         &mut h,
-        UiEvent::KeyDown(make_key(
+        UiEvent::untimed(UiEventData::KeyDown(make_key(
             Key::Named(NamedKey::Enter),
             Code::Enter,
             KeyState::Pressed,
             Modifiers::SHIFT,
             false,
             false,
-        )),
+        ))),
     );
     assert_eq!(h.clicks_on(btn), 1);
     assert_eq!(h.last_click_mods(btn), Some(Modifiers::SHIFT));
@@ -1014,14 +1015,14 @@ fn enter_modifier_filtering() {
     drive(
         &mut doc,
         &mut h,
-        UiEvent::KeyDown(make_key(
+        UiEvent::untimed(UiEventData::KeyDown(make_key(
             Key::Named(NamedKey::Enter),
             Code::Enter,
             KeyState::Pressed,
             Modifiers::ALT,
             false,
             false,
-        )),
+        ))),
     );
     assert_eq!(h.clicks_on(lnk), 0);
     assert!(nav.take().is_empty());
@@ -1030,14 +1031,14 @@ fn enter_modifier_filtering() {
         drive(
             &mut doc,
             &mut h,
-            UiEvent::KeyDown(make_key(
+            UiEvent::untimed(UiEventData::KeyDown(make_key(
                 Key::Named(NamedKey::Enter),
                 Code::Enter,
                 KeyState::Pressed,
                 allowed_mod,
                 false,
                 false,
-            )),
+            ))),
         );
         assert_eq!(h.last_click_mods(lnk), Some(allowed_mod));
     }
@@ -1072,14 +1073,14 @@ fn enter_auto_repeat_fires_once() {
         drive(
             &mut doc,
             &mut h,
-            UiEvent::KeyDown(make_key(
+            UiEvent::untimed(UiEventData::KeyDown(make_key(
                 Key::Named(NamedKey::Enter),
                 Code::Enter,
                 KeyState::Pressed,
                 Modifiers::empty(),
                 true,
                 false,
-            )),
+            ))),
         );
     }
     assert_eq!(h.clicks_on(sum), 1);
@@ -1114,14 +1115,14 @@ fn space_keydown_arms_active_without_clicking() {
         drive(
             &mut doc,
             &mut h,
-            UiEvent::KeyDown(make_key(
+            UiEvent::untimed(UiEventData::KeyDown(make_key(
                 Key::Character(" ".to_string()),
                 Code::Space,
                 KeyState::Pressed,
                 m,
                 false,
                 false,
-            )),
+            ))),
         );
         assert!(!state_of(&doc, btn).contains(ElementState::ACTIVE));
     }
@@ -1172,14 +1173,14 @@ fn space_hold_escape_autorepeat_stays_disarmed() {
     drive(
         &mut doc,
         &mut h,
-        UiEvent::KeyDown(make_key(
+        UiEvent::untimed(UiEventData::KeyDown(make_key(
             Key::Character(" ".to_string()),
             Code::Space,
             KeyState::Pressed,
             Modifiers::empty(),
             true,
             false,
-        )),
+        ))),
     );
     assert!(!state_of(&doc, btn).contains(ElementState::ACTIVE));
 
@@ -1360,7 +1361,7 @@ fn space_cancelled_when_disabled_or_removed_mid_hold() {
     drive(&mut doc, &mut h, space_down());
     assert!(state_of(&doc, b_hide).contains(ElementState::ACTIVE));
     doc.set_style_property(b_hide, "display", "none");
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert!(!state_of(&doc, b_hide).contains(ElementState::ACTIVE));
     drive(&mut doc, &mut h, space_up());
     assert_eq!(h.clicks_on(b_hide), 0);
@@ -1444,6 +1445,7 @@ fn detached_node_cannot_activate() {
             false,
         )),
         EventDispatchSource::Input,
+        Timestamp::ZERO,
     ));
     drop(driver);
     assert_eq!(h.total_clicks(), 0);
@@ -1473,7 +1475,7 @@ fn disabled_button_input_inert_anchor_ignores_disabled() {
     press_enter(&mut doc, &mut h);
     press_space(&mut doc, &mut h);
     for ev in [enter_down(), space_down(), space_up()] {
-        let (UiEvent::KeyDown(kd) | UiEvent::KeyUp(kd)) = ev else {
+        let (UiEventData::KeyDown(kd) | UiEventData::KeyUp(kd)) = ev.data else {
             unreachable!()
         };
         let data = if kd.state == KeyState::Pressed {
@@ -1485,6 +1487,7 @@ fn disabled_button_input_inert_anchor_ignores_disabled() {
             dbtn,
             data,
             EventDispatchSource::Input,
+            Timestamp::ZERO,
         ));
     }
     assert_eq!(h.clicks_on(dbtn), 0);
@@ -1494,7 +1497,7 @@ fn disabled_button_input_inert_anchor_ignores_disabled() {
     press_enter(&mut doc, &mut h);
     press_space(&mut doc, &mut h);
     for ev in [enter_down(), space_down(), space_up()] {
-        let (UiEvent::KeyDown(kd) | UiEvent::KeyUp(kd)) = ev else {
+        let (UiEventData::KeyDown(kd) | UiEventData::KeyUp(kd)) = ev.data else {
             unreachable!()
         };
         let data = if kd.state == KeyState::Pressed {
@@ -1506,6 +1509,7 @@ fn disabled_button_input_inert_anchor_ignores_disabled() {
             dinp,
             data,
             EventDispatchSource::Input,
+            Timestamp::ZERO,
         ));
     }
     assert_eq!(h.clicks_on(dinp), 0);
@@ -1519,8 +1523,8 @@ fn disabled_button_input_inert_anchor_ignores_disabled() {
 
     let (ax, ay) = node_center(&doc, alink);
     let pe = mouse_event(ax, ay);
-    drive(&mut doc, &mut h, UiEvent::PointerDown(pe.clone()));
-    drive(&mut doc, &mut h, UiEvent::PointerUp(pe));
+    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerDown(pe.clone())));
+    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerUp(pe)));
     assert_eq!(nav.take().len(), 1);
 }
 
@@ -1631,8 +1635,8 @@ fn keyboard_activation_preserves_focus_visible_ring() {
     // Contrast: mouse click on #chk clears FOCUSRING (FocusSource::Pointer)
     let (cx, cy) = node_center(&doc, chk);
     let pe = mouse_event(cx, cy);
-    drive(&mut doc, &mut h, UiEvent::PointerDown(pe.clone()));
-    drive(&mut doc, &mut h, UiEvent::PointerUp(pe));
+    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerDown(pe.clone())));
+    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerUp(pe)));
     assert_eq!(doc.get_focussed_node_id(), Some(chk));
     assert!(!state_of(&doc, chk).contains(ElementState::FOCUSRING));
 }
@@ -1650,10 +1654,10 @@ fn keyboard_click_after_mouse_dblclick_no_spurious_dblclick() {
     let pe = mouse_event(bx, by);
 
     // Two quick mouse clicks produce 1 DoubleClick (leaving click_count == 2 if not reset)
-    drive(&mut doc, &mut h, UiEvent::PointerDown(pe.clone()));
-    drive(&mut doc, &mut h, UiEvent::PointerUp(pe.clone()));
-    drive(&mut doc, &mut h, UiEvent::PointerDown(pe.clone()));
-    drive(&mut doc, &mut h, UiEvent::PointerUp(pe));
+    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerDown(pe.clone())));
+    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerUp(pe.clone())));
+    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerDown(pe.clone())));
+    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerUp(pe)));
     assert_eq!(h.clicks_on(btn), 2);
     assert_eq!(h.dblclicks_on(btn), 1);
 

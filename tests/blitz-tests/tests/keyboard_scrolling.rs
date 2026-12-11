@@ -9,7 +9,7 @@ use std::sync::{
 use blitz_dom::{Document, DocumentConfig, EventDriver, EventHandler, NodeId};
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::{
-    events::{BlitzKeyEvent, DomEvent, DomEventData, EventState, KeyState, UiEvent},
+    events::{BlitzKeyEvent, DomEvent, DomEventData, EventState, KeyState, UiEvent, UiEventData},
     shell::{ColorScheme, ShellProvider, Viewport},
 };
 use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
@@ -57,7 +57,7 @@ fn make_doc(html: &str) -> (HtmlDocument, Arc<RecordingShell>) {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     (doc, shell)
 }
 
@@ -73,7 +73,7 @@ fn send_key(
         _ => None,
     };
     let mut driver = EventDriver::new(doc, handler);
-    driver.handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
+    driver.handle_ui_event(UiEvent::untimed(UiEventData::KeyDown(BlitzKeyEvent {
         key,
         code,
         modifiers,
@@ -82,7 +82,7 @@ fn send_key(
         is_composing: false,
         state: KeyState::Pressed,
         text,
-    }));
+    })));
 }
 
 fn sel(doc: &HtmlDocument, selector: &str) -> NodeId {

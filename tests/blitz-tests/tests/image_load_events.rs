@@ -67,7 +67,7 @@ fn valid_image_queues_load() {
         "http://example.com/a.png".into(),
         Bytes::copy_from_slice(PNG),
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert_eq!(events(&mut doc), ["load"]);
 }
 
@@ -76,7 +76,7 @@ fn failed_image_queues_error() {
     let (mut doc, net) = document(r#"<img src="missing.png">"#);
     let handler = take_request(&net, "missing.png");
     handler.error("http://example.com/missing.png".into(), "not found".into());
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert_eq!(events(&mut doc), ["error"]);
 }
 
@@ -87,7 +87,7 @@ fn cached_image_queues_load_without_fetch() {
         "http://example.com/a.png".into(),
         Bytes::copy_from_slice(PNG),
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     events(&mut doc);
 
     let second = doc.get_element_by_id("second").unwrap();
@@ -115,7 +115,7 @@ fn stale_image_completion_does_not_apply_or_queue_load() {
         "http://example.com/a.png".into(),
         Bytes::copy_from_slice(PNG),
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert_eq!(events(&mut doc), Vec::<&str>::new());
     assert!(!matches!(
         doc.get_node(image)
@@ -130,7 +130,7 @@ fn stale_image_completion_does_not_apply_or_queue_load() {
         "http://example.com/b.png".into(),
         Bytes::copy_from_slice(PNG),
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert_eq!(events(&mut doc), ["load"]);
     assert_eq!(
         doc.get_node(image)

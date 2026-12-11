@@ -20,7 +20,7 @@ fn paint_html(html: &str) -> Scene {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     let mut scene = Scene::new();
     paint_scene(&mut scene, doc.as_mut(), 1.0, 200, 100, 0, 0);
     scene

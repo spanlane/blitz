@@ -4,7 +4,7 @@
 use blitz_test_harness::{Harness, HarnessOptions, pointer_event};
 use blitz_traits::events::{
     BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, MouseEventButton,
-    MouseEventButtons, Point, PointerCoords, UiEvent,
+    MouseEventButtons, Point, PointerCoords, UiEvent, UiEventData,
 };
 use keyboard_types::Modifiers;
 
@@ -25,7 +25,7 @@ fn mouse_event(client_x: f32, client_y: f32, page_x: f32, page_y: f32) -> BlitzP
 }
 
 fn wheel_event(coords: PointerCoords) -> UiEvent {
-    UiEvent::Wheel(BlitzWheelEvent {
+    UiEvent::untimed(UiEventData::Wheel(BlitzWheelEvent {
         delta: BlitzWheelDelta::Pixels(0.0, -100.0),
         phase: Default::default(),
         source: Default::default(),
@@ -33,7 +33,7 @@ fn wheel_event(coords: PointerCoords) -> UiEvent {
         buttons: MouseEventButtons::empty(),
         mods: Modifiers::default(),
         element: Point::default(),
-    })
+    }))
 }
 
 fn assert_no_mouse_moves(events: &[String]) {
@@ -64,7 +64,7 @@ fn scroll_hover_refresh_deduplicates_same_position_mouse_move() {
     let item2 = harness.node("#item2");
     let initial = mouse_event(50.0, 50.0, 50.0, 50.0);
 
-    harness.dispatch_recorded([UiEvent::PointerMove(initial.clone())]);
+    harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(initial.clone()))]);
     harness.pump();
     assert_eq!(harness.hovered(), Some(item1));
     assert!(harness.base().get_node(item1).unwrap().is_hovered());
@@ -80,7 +80,7 @@ fn scroll_hover_refresh_deduplicates_same_position_mouse_move() {
     assert!(!harness.base().get_node(item1).unwrap().is_hovered());
     assert!(harness.base().get_node(item2).unwrap().is_hovered());
 
-    let events = harness.dispatch_recorded([UiEvent::PointerMove(initial)]);
+    let events = harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(initial))]);
     assert_no_mouse_moves(&events);
 }
 
@@ -101,7 +101,7 @@ fn viewport_scroll_deduplicates_unchanged_client_position() {
     let item2 = harness.node("#item2");
     let initial = mouse_event(50.0, 50.0, 50.0, 50.0);
 
-    harness.dispatch_recorded([UiEvent::PointerMove(initial.clone())]);
+    harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(initial.clone()))]);
     harness.pump();
     assert_eq!(harness.hovered(), Some(item1));
 
@@ -117,7 +117,8 @@ fn viewport_scroll_deduplicates_unchanged_client_position() {
     assert_eq!(after_scroll.client_y(), initial.client_y());
     assert_ne!(after_scroll.page_y(), initial.page_y());
 
-    let events = harness.dispatch_recorded([UiEvent::PointerMove(after_scroll)]);
+    let events =
+        harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(after_scroll))]);
     assert_no_mouse_moves(&events);
     assert_eq!(harness.hovered(), Some(item2));
 }
@@ -137,7 +138,9 @@ fn real_move_and_reentry_after_leave_still_dispatch() {
     let item = harness.node("#item");
     let original = mouse_event(50.0, 50.0, 50.0, 50.0);
 
-    let initial = harness.dispatch_recorded([UiEvent::PointerMove(original.clone())]);
+    let initial = harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(
+        original.clone(),
+    ))]);
     assert_eq!(
         initial.iter().filter(|name| *name == "pointermove").count(),
         1
@@ -149,7 +152,8 @@ fn real_move_and_reentry_after_leave_still_dispatch() {
     assert_eq!(harness.hovered(), Some(item));
 
     let moved = mouse_event(51.0, 50.0, 51.0, 50.0);
-    let moved_events = harness.dispatch_recorded([UiEvent::PointerMove(moved.clone())]);
+    let moved_events =
+        harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(moved.clone()))]);
     assert_eq!(
         moved_events
             .iter()
@@ -166,10 +170,10 @@ fn real_move_and_reentry_after_leave_still_dispatch() {
     );
 
     let leave = mouse_event(51.0, 50.0, 51.0, 50.0);
-    harness.dispatch_recorded([UiEvent::PointerLeave(leave)]);
+    harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerLeave(leave))]);
     assert_eq!(harness.hovered(), None);
 
-    let reentered = harness.dispatch_recorded([UiEvent::PointerMove(moved)]);
+    let reentered = harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(moved))]);
     assert_eq!(
         reentered
             .iter()

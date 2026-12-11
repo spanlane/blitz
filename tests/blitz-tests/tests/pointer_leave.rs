@@ -361,7 +361,10 @@ fn pointer_events_none_refresh_hover_still_dispatches_leave_on_next_move() {
     let container = harness.node("#container");
     let child = harness.node("#child");
 
-    dispatch_detailed(&mut harness, UiEvent::PointerMove(mouse_event(50.0, 50.0)));
+    dispatch_detailed(
+        &mut harness,
+        UiEvent::untimed(UiEventData::PointerMove(mouse_event(50.0, 50.0))),
+    );
     harness.pump();
     assert_eq!(harness.hovered(), Some(child));
 
@@ -382,7 +385,7 @@ fn pointer_events_none_refresh_hover_still_dispatches_leave_on_next_move() {
     // out/leave boundary events for the previously entered container/child chain.
     let events = dispatch_detailed(
         &mut harness,
-        UiEvent::PointerMove(mouse_event(150.0, 150.0)),
+        UiEvent::untimed(UiEventData::PointerMove(mouse_event(150.0, 150.0))),
     );
     harness.pump();
 
@@ -430,7 +433,10 @@ fn removing_hovered_child_still_dispatches_leave_on_surviving_container() {
     let container = harness.node("#container");
     let child = harness.node("#child");
 
-    dispatch_detailed(&mut harness, UiEvent::PointerMove(mouse_event(50.0, 50.0)));
+    dispatch_detailed(
+        &mut harness,
+        UiEvent::untimed(UiEventData::PointerMove(mouse_event(50.0, 50.0))),
+    );
     harness.pump();
     assert_eq!(harness.hovered(), Some(child));
 
@@ -447,7 +453,7 @@ fn removing_hovered_child_still_dispatches_leave_on_surviving_container() {
     // without touching the dropped child node.
     let events = dispatch_detailed(
         &mut harness,
-        UiEvent::PointerMove(mouse_event(150.0, 150.0)),
+        UiEvent::untimed(UiEventData::PointerMove(mouse_event(150.0, 150.0))),
     );
     harness.pump();
 

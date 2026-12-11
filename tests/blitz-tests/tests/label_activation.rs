@@ -1,6 +1,6 @@
 use blitz_dom::{Document, ElementState, EventDriver, EventHandler};
 use blitz_test_harness::{Harness, mouse_pointer_event};
-use blitz_traits::events::{DomEvent, DomEventData, EventState, UiEvent};
+use blitz_traits::events::{DomEvent, DomEventData, EventState, UiEvent, UiEventData};
 use blitz_traits::node_id::NodeId;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -55,8 +55,8 @@ fn click_recording_targets(
                 cancel_click_target,
             },
         );
-        driver.handle_ui_event(UiEvent::PointerDown(ptr.clone()));
-        driver.handle_ui_event(UiEvent::PointerUp(ptr));
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(ptr.clone())));
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerUp(ptr)));
     }
     harness.pump();
     Rc::try_unwrap(clicks).unwrap().into_inner()

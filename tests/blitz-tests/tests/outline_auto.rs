@@ -21,7 +21,7 @@ fn pixel_at(html: &str, x: u32, y: u32) -> [u8; 3] {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     let buffer = render_to_buffer::<VelloCpuImageRenderer, _>(
         |scene| paint_scene(scene, &mut doc, 1.0, 160, 100, 0, 0),
         160,

@@ -111,12 +111,12 @@ fn tab_traversal_observes_ancestor_display_changes() {
     doc.set_focus_to(before);
     assert_eq!(doc.focus_next_node(), Some(middle));
     doc.set_style_property(group, "display", "none");
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     // Search from a focused control that has just become hidden.
     assert_eq!(doc.focus_next_node(), Some(after));
     assert_eq!(doc.focus_prev_node(), Some(before));
     doc.set_style_property(group, "display", "block");
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert_eq!(doc.focus_next_node(), Some(middle));
 }
 
