@@ -560,6 +560,8 @@ pub(crate) fn handle_pointerup(
     default_prevented: bool,
     timestamp: Timestamp,
 ) {
+    let down_target = doc.mousedown_node_id.take();
+
     if doc.devtools().highlight_hover {
         if let Some(mut node) = doc.get_node(target) {
             if event.button == MouseEventButton::Secondary {
@@ -603,34 +605,62 @@ pub(crate) fn handle_pointerup(
         doc.shell_provider.request_redraw();
     }
 
-    let Some(click_target) =
-        click_target.filter(|&id| doc.nodes.get(id).is_some_and(|n| n.flags.is_in_document()))
-    else {
-        return;
-    };
+    let up_target =
+        click_target.filter(|&id| doc.nodes.get(id).is_some_and(|n| n.flags.is_in_document()));
+    let lca_target = resolve_click_target(doc, down_target, up_target);
 
     if do_click {
         match event.button {
             MouseEventButton::Main => {
-                if event.is_finger() {
-                    update_focus_for_press(doc, click_target, timestamp);
+                if let Some(target) = lca_target {
+                    if event.is_finger() {
+                        update_focus_for_press(doc, target, timestamp);
+                    }
+                    doc.queue_ua_event(target, DomEventData::Click(event.clone()), timestamp);
                 }
-                doc.queue_ua_event(click_target, DomEventData::Click(event.clone()), timestamp);
             }
             MouseEventButton::Secondary => {
-                doc.queue_ua_event(click_target, DomEventData::AuxClick(event.clone()), timestamp);
-                doc.queue_ua_event(
-                    click_target,
-                    DomEventData::ContextMenu(event.clone()),
-                    timestamp,
-                );
+                if let Some(target) = lca_target {
+                    doc.queue_ua_event(target, DomEventData::AuxClick(event.clone()), timestamp);
+                }
+                if let Some(target) = up_target {
+                    doc.queue_ua_event(target, DomEventData::ContextMenu(event.clone()), timestamp);
+                }
             }
             MouseEventButton::Auxiliary | MouseEventButton::Fourth | MouseEventButton::Fifth => {
-                doc.queue_ua_event(click_target, DomEventData::AuxClick(event.clone()), timestamp);
+                if let Some(target) = lca_target {
+                    doc.queue_ua_event(target, DomEventData::AuxClick(event.clone()), timestamp);
+                }
             }
             MouseEventButton::None => {}
         }
     }
+}
+
+/// Resolve the W3C UI Events §5.3.2 `click` / `auxclick` target as the nearest
+/// common inclusive ancestor of the `pointerdown` and `pointerup` targets.
+fn resolve_click_target(
+    doc: &BaseDocument,
+    down_target: Option<NodeId>,
+    up_target: Option<NodeId>,
+) -> Option<NodeId> {
+    let down_id =
+        down_target.filter(|&id| doc.nodes.get(id).is_some_and(|n| n.flags.is_in_document()))?;
+    let up_id =
+        up_target.filter(|&id| doc.nodes.get(id).is_some_and(|n| n.flags.is_in_document()))?;
+    if down_id == up_id {
+        return Some(up_id);
+    }
+
+    let down_chain = doc.node_chain(down_id);
+    let up_chain = doc.node_chain(up_id);
+    down_chain
+        .iter()
+        .rev()
+        .zip(up_chain.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(&id, _)| id)
+        .last()
 }
 
 /// Focus the nearest inclusive ancestor of `target` that is focusable (including
@@ -1042,5 +1072,240 @@ mod tests {
         // Direct click on enabled tabindex="-1" button #r2 focuses #r2.
         click_node_center(&mut doc, r2);
         assert_eq!(doc.focus_node_id, Some(r2));
+    }
+
+    #[test]
+    fn portaled_overlay_mounted_on_pointerdown_dispatches_click_to_common_ancestor() {
+        use crate::{Document, EventHandler};
+        use blitz_traits::events::{DomEvent, DomEventData, EventState};
+
+        struct Recorder {
+            body_id: NodeId,
+            trigger_id: NodeId,
+            portal_item_id: Option<NodeId>,
+            clicks: Vec<NodeId>,
+            pointerups: Vec<NodeId>,
+        }
+
+        impl EventHandler for &mut Recorder {
+            fn handle_event(
+                &mut self,
+                _chain: &[NodeId],
+                event: &mut DomEvent,
+                doc: &mut dyn Document,
+                _event_state: &mut EventState,
+            ) {
+                match &event.data {
+                    DomEventData::PointerDown(_) if event.target == self.trigger_id => {
+                        let mut base = doc.inner_mut();
+                        let mut mutator = base.mutate();
+                        let portal = mutator.create_element(
+                            qual_name!("div", html),
+                            vec![attr(qual_name!("id"), "portal")],
+                        );
+                        let item = mutator.create_element(
+                            qual_name!("div", html),
+                            vec![
+                                attr(qual_name!("id"), "select-item"),
+                                attr(qual_name!("role"), "option"),
+                                attr(
+                                    qual_name!("style"),
+                                    "position:fixed;left:0;top:0;width:120px;height:40px;z-index:50;",
+                                ),
+                            ],
+                        );
+                        mutator.append_children(portal, &[item]);
+                        mutator.append_children(self.body_id, &[portal]);
+                        drop(mutator);
+                        base.resolve_at_frame_time();
+                        self.portal_item_id = Some(item);
+                    }
+                    DomEventData::PointerUp(_) => self.pointerups.push(event.target),
+                    DomEventData::Click(_) => self.clicks.push(event.target),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![attr(qual_name!("style"), "margin:0;width:400px;height:300px;")],
+        );
+        let wrapper = mutator.create_element(
+            qual_name!("div", html),
+            vec![attr(qual_name!("id"), "trigger-wrapper")],
+        );
+        let trigger = mutator.create_element(
+            qual_name!("button", html),
+            vec![
+                attr(qual_name!("id"), "select-trigger"),
+                attr(qual_name!("style"), "display:block;width:120px;height:40px;"),
+            ],
+        );
+        mutator.append_children(wrapper, &[trigger]);
+        mutator.append_children(body, &[wrapper]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+
+        let mut recorder = Recorder {
+            body_id: body,
+            trigger_id: trigger,
+            portal_item_id: None,
+            clicks: Vec::new(),
+            pointerups: Vec::new(),
+        };
+        {
+            let mut driver = EventDriver::new(&mut doc, &mut recorder);
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(mouse_event(
+                20.0,
+                20.0,
+                MouseEventButton::Main,
+                MouseEventButtons::Primary,
+            ))));
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerUp(mouse_event(
+                20.0,
+                20.0,
+                MouseEventButton::Main,
+                MouseEventButtons::None,
+            ))));
+        }
+
+        let item_id = recorder
+            .portal_item_id
+            .expect("pointerdown on trigger must mount portaled item");
+        assert_eq!(
+            recorder.pointerups,
+            vec![item_id],
+            "pointerup must hit the portaled SelectItem covering the pointer"
+        );
+        assert_eq!(
+            recorder.clicks,
+            vec![body],
+            "click must dispatch to nearest common inclusive ancestor (<body>), not portaled SelectItem"
+        );
+        assert_eq!(doc.get_mousedown_node_id(), None);
+    }
+
+    #[test]
+    fn click_target_resolves_shared_element_ancestor_and_ignores_unpaired_pointerup() {
+        use crate::{Document, EventHandler};
+        use blitz_traits::events::{DomEvent, DomEventData, EventState};
+
+        #[derive(Default)]
+        struct ClickRecorder(Vec<NodeId>);
+        impl EventHandler for &mut ClickRecorder {
+            fn handle_event(
+                &mut self,
+                _chain: &[NodeId],
+                event: &mut DomEvent,
+                _doc: &mut dyn Document,
+                _event_state: &mut EventState,
+            ) {
+                if matches!(event.data, DomEventData::Click(_)) {
+                    self.0.push(event.target);
+                }
+            }
+        }
+
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![attr(qual_name!("style"), "margin:0;")],
+        );
+        let button = mutator.create_element(
+            qual_name!("button", html),
+            vec![
+                attr(qual_name!("id"), "btn"),
+                attr(
+                    qual_name!("style"),
+                    "display:flex;width:120px;height:40px;padding:0;border:0;",
+                ),
+            ],
+        );
+        let left = mutator.create_element(
+            qual_name!("span", html),
+            vec![attr(qual_name!("style"), "display:block;width:60px;height:40px;")],
+        );
+        let right = mutator.create_element(
+            qual_name!("span", html),
+            vec![attr(qual_name!("style"), "display:block;width:60px;height:40px;")],
+        );
+        mutator.append_children(button, &[left, right]);
+        mutator.append_children(body, &[button]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+
+        let mut clicks = ClickRecorder::default();
+        // Unpaired pointerup without prior pointerdown must not emit click.
+        {
+            let mut driver = EventDriver::new(&mut doc, &mut clicks);
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerUp(mouse_event(
+                10.0,
+                10.0,
+                MouseEventButton::Main,
+                MouseEventButtons::None,
+            ))));
+        }
+        assert!(clicks.0.is_empty());
+
+        // Press on left child, release on right sibling -> click dispatches to shared parent <button>.
+        {
+            let mut driver = EventDriver::new(&mut doc, &mut clicks);
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(mouse_event(
+                15.0,
+                20.0,
+                MouseEventButton::Main,
+                MouseEventButtons::Primary,
+            ))));
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerUp(mouse_event(
+                90.0,
+                20.0,
+                MouseEventButton::Main,
+                MouseEventButtons::None,
+            ))));
+        }
+        assert_eq!(clicks.0, vec![button]);
+
+        // PointerCancel clears mousedown state so a trailing PointerUp emits no click.
+        clicks.0.clear();
+        {
+            let mut driver = EventDriver::new(&mut doc, &mut clicks);
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(mouse_event(
+                15.0,
+                20.0,
+                MouseEventButton::Main,
+                MouseEventButtons::Primary,
+            ))));
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerCancel(mouse_event(
+                15.0,
+                20.0,
+                MouseEventButton::Main,
+                MouseEventButtons::None,
+            ))));
+            driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerUp(mouse_event(
+                15.0,
+                20.0,
+                MouseEventButton::Main,
+                MouseEventButtons::None,
+            ))));
+        }
+        assert!(clicks.0.is_empty());
     }
 }
