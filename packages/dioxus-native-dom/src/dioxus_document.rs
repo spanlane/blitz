@@ -1236,6 +1236,65 @@ mod tests {
     }
 
     #[test]
+    fn pre_redraw_resolve_frame_and_redraw_resolve_and_settle_at_same_timestamp_do_not_advance_or_double_fire() {
+        fn app() -> Element {
+            let log = consume_context::<TransitionLog>();
+            rsx! {
+                div {
+                    style: "transition: opacity 0.1s linear; opacity: 1;",
+                    ontransitionend: move |evt| {
+                        log.push(evt.property_name());
+                    },
+                    "hello"
+                }
+            }
+        }
+
+        let log = TransitionLog::default();
+        let vdom = VirtualDom::new(app).with_root_context(log.clone());
+        let mut doc = DioxusDocument::new(
+            vdom,
+            DocumentConfig {
+                viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+                ..Default::default()
+            },
+        );
+        doc.initial_build();
+
+        let div_id = doc
+            .inner
+            .borrow()
+            .get_node(doc.main_element_id)
+            .unwrap()
+            .children[0];
+
+        doc.resolve_and_settle(Timestamp::ZERO, None);
+        doc.inner
+            .borrow_mut()
+            .mutate()
+            .set_style_property(div_id, "opacity", "0");
+        doc.resolve_and_settle(Timestamp::ZERO, None);
+        assert!(doc.inner.borrow().has_active_animations(div_id));
+
+        // Simulate DioxusApplication RedrawRequested Pass A + Pass B sharing one latched timestamp mid-flight.
+        let t_mid = Timestamp::from_duration(std::time::Duration::from_millis(95));
+        doc.inner.borrow_mut().resolve_frame(t_mid);
+        assert!(doc.inner.borrow().has_active_animations(div_id));
+        doc.poll(None);
+        doc.resolve_and_settle(t_mid, None);
+        assert!(doc.inner.borrow().has_active_animations(div_id));
+        assert!(log.0.borrow().is_empty());
+
+        // Simulate Pass A + Pass B sharing one latched timestamp at completion: must fire once, never twice.
+        let t_end = Timestamp::from_duration(std::time::Duration::from_millis(150));
+        doc.inner.borrow_mut().resolve_frame(t_end);
+        assert!(!doc.inner.borrow().has_active_animations(div_id));
+        doc.poll(None);
+        doc.resolve_and_settle(t_end, None);
+        assert_eq!(*log.0.borrow(), vec!["opacity".to_string()]);
+    }
+
+    #[test]
     fn pointer_capture_routes_events_and_lifecycle_to_dioxus_handlers() {
         use crate::{NativePointerData, NodeHandle};
         use blitz_traits::events::{

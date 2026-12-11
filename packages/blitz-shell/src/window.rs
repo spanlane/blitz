@@ -141,6 +141,10 @@ pub struct View<Rend: WindowRenderer> {
     /// [`needs_wakeup_in`](blitz_dom::BaseDocument::needs_wakeup_in) and
     /// [`needs_wakeup_at`](blitz_dom::BaseDocument::needs_wakeup_at)).
     pub(crate) wakeup_deadline: Option<Instant>,
+
+    /// Frame timestamp latched by an embedder during a pre-redraw resolve on the same
+    /// `RedrawRequested`, consumed once by [`Self::redraw`] so Pass A and Pass B share one clock.
+    pending_redraw_timestamp: Option<Timestamp>,
 }
 
 impl<Rend: WindowRenderer> Drop for View<Rend> {
@@ -254,6 +258,7 @@ impl<Rend: WindowRenderer> View<Rend> {
             ios_request_redraw: std::cell::Cell::new(false),
 
             wakeup_deadline: None,
+            pending_redraw_timestamp: None,
         }
     }
 
@@ -305,6 +310,15 @@ impl<Rend: WindowRenderer> View<Rend> {
     /// The current time on the clock which drives the document's frame times
     pub fn now(&self) -> Timestamp {
         Timestamp::from_duration(self.clock_origin.elapsed())
+    }
+
+    /// Sample and latch the frame timestamp for the upcoming [`Self::redraw`] pass on the
+    /// same `RedrawRequested`, ensuring pre-redraw observers and `redraw()` evaluate the
+    /// document at the exact same animation clock instant.
+    pub fn latch_redraw_timestamp(&mut self) -> Timestamp {
+        let now = self.now();
+        self.pending_redraw_timestamp = Some(now);
+        now
     }
 
     /// Schedule the next redraw the document needs without further input (see
@@ -469,6 +483,8 @@ impl<Rend: WindowRenderer> View<Rend> {
     }
 
     pub fn redraw(&mut self) {
+        let mut latched_now = self.pending_redraw_timestamp.take();
+
         #[cfg(target_os = "ios")]
         self.ios_request_redraw.set(false);
 
@@ -482,7 +498,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         self.refresh_safe_area();
 
-        let now = self.now();
+        let now = take_or_sample_redraw_timestamp(&mut latched_now, || self.now());
         let is_visible = self.is_visible;
 
         self.doc.resolve_and_settle(now, self.waker.as_ref());
@@ -1135,6 +1151,13 @@ fn reconcile_input_wakeup_deadline(
     }
 }
 
+fn take_or_sample_redraw_timestamp(
+    latched: &mut Option<Timestamp>,
+    sample: impl FnOnce() -> Timestamp,
+) -> Timestamp {
+    latched.take().unwrap_or_else(sample)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,5 +1221,28 @@ mod tests {
             reconcile_input_wakeup_deadline(None, Some(pushed_next), now),
             Some(pushed_next)
         );
+    }
+
+    #[test]
+    fn redraw_timestamp_latch_reuses_once_and_falls_back_to_fresh_sample() {
+        let t1 = Timestamp::from_duration(Duration::from_millis(149));
+        let t2 = Timestamp::from_duration(Duration::from_millis(151));
+        let mut slot = Some(t1);
+        let mut sampled = 0usize;
+
+        let first = take_or_sample_redraw_timestamp(&mut slot, || {
+            sampled += 1;
+            t2
+        });
+        assert_eq!(first, t1);
+        assert_eq!(sampled, 0, "latched timestamp must avoid a second clock sample");
+        assert_eq!(slot, None, "latched timestamp must be consumed once");
+
+        let second = take_or_sample_redraw_timestamp(&mut slot, || {
+            sampled += 1;
+            t2
+        });
+        assert_eq!(second, t2);
+        assert_eq!(sampled, 1, "subsequent redraw without latch must sample fresh time");
     }
 }

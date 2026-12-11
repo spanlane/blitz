@@ -279,7 +279,8 @@ impl ApplicationHandler for DioxusNativeApplication {
             return;
         }
 
-        // Resolve layout before RedrawRequested handlers so observers read settled geometry
+        // Resolve layout before RedrawRequested handlers so observers read settled geometry,
+        // latching the single frame timestamp reused by View::redraw() on this RedrawRequested.
         if matches!(event, WindowEvent::RedrawRequested)
             && let Some(window) = self.inner.windows.get_mut(&window_id)
         {
@@ -288,7 +289,7 @@ impl ApplicationHandler for DioxusNativeApplication {
                     break;
                 }
             }
-            let now = window.now();
+            let now = window.latch_redraw_timestamp();
             window.doc.inner_mut().resolve_frame(now);
         }
 
