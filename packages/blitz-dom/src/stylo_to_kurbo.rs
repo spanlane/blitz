@@ -97,22 +97,18 @@ pub fn resolve_2d_transform(
             // The `has_3d` flag means a 3d function appeared in the list, not that the
             // matrix needs 3d: `translate3d(x, y, 0)` sets it while resolving to a
             // plain 2d translation, and `scale3d(s, s, s)` sets `m33 = s` without
-            // introducing any Z-to-XY coupling or perspective.
+            // Z-to-XY coupling or perspective.
             //
-            // Accept any orthographic/affine Z-preserving matrix with zero Z-to-XY
-            // coupling and zero perspective, projecting its 2D components to
-            // `kurbo::Affine` while continuing to reject true 3D rotations and
-            // perspective transforms.
-            //
-            // TODO: support full 3D transforms. Outside a 3d rendering context the
-            // spec still applies the transform as a painting effect -- its own example
-            // paints `rotateY(50deg)` narrower.
+            // TODO: support 3D transforms. Outside a 3d rendering context the spec
+            // still applies the transform as a painting effect -- its own example
+            // paints `rotateY(50deg)` narrower -- so dropping one is wrong.
             // See: https://drafts.csswg.org/css-transforms-2/#3d-transform-rendering
             .filter(|(t, _has_3d)| {
                 t.m13 == 0.0
                     && t.m23 == 0.0
                     && t.m31 == 0.0
                     && t.m32 == 0.0
+                    && t.m43 == 0.0
                     && t.m14 == 0.0
                     && t.m24 == 0.0
                     && t.m34 == 0.0
@@ -232,13 +228,12 @@ mod tests {
             .expect("scale3d(s, s, s) should resolve to a 2D Affine");
         assert_affine_approx(scale_only, [0.95, 0.0, 0.0, 0.95, 0.0, 0.0]);
 
-        let translate_z = resolve_div_transform("translate3d(10px, 20px, 5px)")
-            .expect("orthographic translate3d with non-zero Z should project to 2D Affine");
-        assert_affine_approx(translate_z, [1.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+        assert_eq!(resolve_div_transform("scale3d(1, 1, 0.5)"), None);
     }
 
     #[test]
     fn true_3d_rotations_and_perspective_are_rejected() {
+        assert_eq!(resolve_div_transform("translate3d(10px, 20px, 5px)"), None);
         assert_eq!(resolve_div_transform("rotateX(45deg)"), None);
         assert_eq!(resolve_div_transform("rotateY(45deg)"), None);
         assert_eq!(resolve_div_transform("perspective(500px)"), None);
