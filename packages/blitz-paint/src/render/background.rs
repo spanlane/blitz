@@ -208,13 +208,8 @@ impl ElementCx<'_, '_> {
             None,
             None,
         );
-        self.context.draw_text_mask(
-            scene,
-            self.node.id,
-            self.transform,
-            true,
-            self.in_transform_animation,
-        );
+        self.context
+            .draw_text_mask(scene, self.node.id, self.transform, true);
         scene.pop_layer();
         scene.pop_layer();
     }

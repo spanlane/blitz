@@ -527,7 +527,6 @@ pub(crate) fn flush_line_decorations(
     let TextPaintOptions {
         scale,
         brush_override,
-        pixel_snap: _,
     } = options;
     let (transform, brush_override) = match shadow {
         Some((shadow, _)) => (
@@ -806,14 +805,7 @@ pub(crate) fn draw_line_text_shadows(
 
             let shadow_transform = transform * Affine::translate(shadow.offset);
             for run in batch() {
-                draw_glyph_run(
-                    scene,
-                    &run,
-                    shadow.color,
-                    shadow_transform,
-                    options.pixel_snap,
-                    cut,
-                );
+                draw_glyph_run(scene, &run, shadow.color, shadow_transform, cut);
             }
             if has_decorations {
                 flush_line_decorations(

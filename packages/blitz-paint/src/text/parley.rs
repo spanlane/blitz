@@ -155,7 +155,6 @@ impl DrawTextContext {
 pub struct TextPaintOptions {
     pub scale: f64,
     pub brush_override: Option<Color>,
-    pub pixel_snap: GlyphPixelSnap,
 }
 
 impl From<f64> for TextPaintOptions {
@@ -163,12 +162,11 @@ impl From<f64> for TextPaintOptions {
         Self {
             scale,
             brush_override: None,
-            pixel_snap: default_glyph_pixel_snap(),
         }
     }
 }
 
-pub(crate) fn default_glyph_pixel_snap() -> GlyphPixelSnap {
+fn default_glyph_pixel_snap() -> GlyphPixelSnap {
     if FONT_EMBOLDEN_ENABLED {
         GlyphPixelSnap::Baseline
     } else {
@@ -222,7 +220,7 @@ pub(crate) fn draw_text_overflow_marker(
         scene.draw_glyphs(
             &run.font,
             run.font_size,
-            options.pixel_snap,
+            default_glyph_pixel_snap(),
             &run.normalized_coords,
             embolden,
             Fill::NonZero,
@@ -278,7 +276,6 @@ pub(crate) fn stroke_text_with_overflow<'a>(
     let TextPaintOptions {
         scale,
         brush_override,
-        pixel_snap,
     } = options;
     let DrawTextContext {
         stack,
@@ -522,7 +519,6 @@ pub(crate) fn stroke_text_with_overflow<'a>(
                 &glyph_run,
                 record.fill_color,
                 transform,
-                pixel_snap,
                 cut,
                 custom_bitmap_glyph_cache.as_mut(),
                 vector_glyphs_scratch,
@@ -585,7 +581,6 @@ fn draw_glyph_run_hybrid(
     glyph_run: &GlyphRun<'_, TextBrush>,
     color: Color,
     transform: Affine,
-    pixel_snap: GlyphPixelSnap,
     cut: Option<Cut>,
     custom_bitmap_glyph_cache: Option<&mut BitmapGlyphCache>,
     vector_glyphs_scratch: &mut Vec<anyrender::Glyph>,
@@ -614,7 +609,7 @@ fn draw_glyph_run_hybrid(
         .unwrap_or(false);
 
     if !has_raster_tables {
-        draw_glyph_run(scene, glyph_run, color, transform, pixel_snap, cut);
+        draw_glyph_run(scene, glyph_run, color, transform, cut);
         return;
     }
 
@@ -650,7 +645,11 @@ fn draw_glyph_run_hybrid(
                 scene.draw_glyphs(
                     font,
                     font_size,
-                    pixel_snap,
+                    if FONT_EMBOLDEN_ENABLED {
+                GlyphPixelSnap::Baseline
+            } else {
+                GlyphPixelSnap::Hinted
+            },
                     normalized_coords,
                     embolden,
                     Fill::NonZero,
@@ -698,7 +697,11 @@ fn draw_glyph_run_hybrid(
         scene.draw_glyphs(
             font,
             font_size,
-            pixel_snap,
+            if FONT_EMBOLDEN_ENABLED {
+                GlyphPixelSnap::Baseline
+            } else {
+                GlyphPixelSnap::Hinted
+            },
             normalized_coords,
             embolden,
             Fill::NonZero,
@@ -719,7 +722,6 @@ pub(crate) fn draw_glyph_run(
     glyph_run: &GlyphRun<'_, TextBrush>,
     color: Color,
     transform: Affine,
-    pixel_snap: GlyphPixelSnap,
     cut: Option<Cut>,
 ) {
     let run = glyph_run.run();
@@ -748,7 +750,11 @@ pub(crate) fn draw_glyph_run(
     scene.draw_glyphs(
         run.font(),
         font_size,
-        pixel_snap,
+        if FONT_EMBOLDEN_ENABLED {
+            GlyphPixelSnap::Baseline
+        } else {
+            GlyphPixelSnap::Hinted
+        },
         normalized_coords,
         embolden,
         Fill::NonZero,
@@ -945,14 +951,7 @@ mod tests {
         let mut recorder = GlyphTransformRecorder(Vec::new());
         for line in layout.lines() {
             for run in glyph_runs(&line) {
-                draw_glyph_run(
-                    &mut recorder,
-                    &run,
-                    Color::BLACK,
-                    Affine::IDENTITY,
-                    default_glyph_pixel_snap(),
-                    None,
-                );
+                draw_glyph_run(&mut recorder, &run, Color::BLACK, Affine::IDENTITY, None);
             }
         }
 
@@ -1102,43 +1101,41 @@ mod tests {
         .expect("cut must resolve");
         let cuts = [(0usize, cut)];
 
-        for snap in [default_glyph_pixel_snap(), GlyphPixelSnap::None] {
-            let mut recorder = GlyphSnapRecorder(Vec::new());
-            let mut ctx = DrawTextContext::default();
-            stroke_text_with_overflow(
-                &mut recorder,
-                text_layout.layout.lines(),
-                &doc,
-                Affine::IDENTITY,
-                TextPaintOptions {
-                    scale: 1.0,
-                    brush_override: None,
-                    pixel_snap: snap,
-                },
-                div_id,
-                &mut ctx,
-                Some((overflow, &cuts)),
-                None,
-            );
-            assert!(
-                recorder.0.len() >= 2,
-                "expected truncated text run(s) plus ellipsis marker run"
-            );
-            let marker_call = recorder.0.last().unwrap();
-            assert!(marker_call.glyph_count >= 1, "marker must emit glyph(s)");
-            assert_eq!(
-                marker_call.pixel_snap, snap,
-                "ellipsis marker must preserve GlyphPixelSnap"
-            );
-            let kept_text_glyphs: usize = recorder.0[..recorder.0.len() - 1]
-                .iter()
-                .map(|c| c.glyph_count)
-                .sum();
-            assert!(
-                kept_text_glyphs < total_glyphs,
-                "truncated text must drop overflowing glyphs ({kept_text_glyphs} < {total_glyphs})"
-            );
-        }
+        let snap = default_glyph_pixel_snap();
+        let mut recorder = GlyphSnapRecorder(Vec::new());
+        let mut ctx = DrawTextContext::default();
+        stroke_text_with_overflow(
+            &mut recorder,
+            text_layout.layout.lines(),
+            &doc,
+            Affine::IDENTITY,
+            TextPaintOptions {
+                scale: 1.0,
+                brush_override: None,
+            },
+            div_id,
+            &mut ctx,
+            Some((overflow, &cuts)),
+            None,
+        );
+        assert!(
+            recorder.0.len() >= 2,
+            "expected truncated text run(s) plus ellipsis marker run"
+        );
+        let marker_call = recorder.0.last().unwrap();
+        assert!(marker_call.glyph_count >= 1, "marker must emit glyph(s)");
+        assert_eq!(
+            marker_call.pixel_snap, snap,
+            "ellipsis marker must preserve GlyphPixelSnap"
+        );
+        let kept_text_glyphs: usize = recorder.0[..recorder.0.len() - 1]
+            .iter()
+            .map(|c| c.glyph_count)
+            .sum();
+        assert!(
+            kept_text_glyphs < total_glyphs,
+            "truncated text must drop overflowing glyphs ({kept_text_glyphs} < {total_glyphs})"
+        );
     }
 
     #[test]
@@ -1186,36 +1183,34 @@ mod tests {
         assert_eq!(clamp.max_lines, 2);
         assert!(clamp.ellipsis.is_some());
 
-        for snap in [default_glyph_pixel_snap(), GlyphPixelSnap::None] {
-            let mut recorder = GlyphSnapRecorder(Vec::new());
-            let mut ctx = DrawTextContext::default();
-            stroke_text_with_overflow(
-                &mut recorder,
-                text_layout.layout.lines(),
-                &doc,
-                Affine::IDENTITY,
-                TextPaintOptions {
-                    scale: 1.0,
-                    brush_override: None,
-                    pixel_snap: snap,
-                },
-                div_id,
-                &mut ctx,
-                None,
-                Some(clamp),
-            );
-            // Line 0 text run + line 1 text run + line 1 clamp ellipsis marker = 3 calls
-            // (lines >= 2 must NOT be painted).
-            assert_eq!(
-                recorder.0.len(),
-                3,
-                "expected 2 visible line runs plus 1 block ellipsis marker run"
-            );
-            assert!(
-                recorder.0.iter().all(|c| c.pixel_snap == snap),
-                "all clamped text and ellipsis runs must preserve GlyphPixelSnap"
-            );
-        }
+        let snap = default_glyph_pixel_snap();
+        let mut recorder = GlyphSnapRecorder(Vec::new());
+        let mut ctx = DrawTextContext::default();
+        stroke_text_with_overflow(
+            &mut recorder,
+            text_layout.layout.lines(),
+            &doc,
+            Affine::IDENTITY,
+            TextPaintOptions {
+                scale: 1.0,
+                brush_override: None,
+            },
+            div_id,
+            &mut ctx,
+            None,
+            Some(clamp),
+        );
+        // Line 0 text run + line 1 text run + line 1 clamp ellipsis marker = 3 calls
+        // (lines >= 2 must NOT be painted).
+        assert_eq!(
+            recorder.0.len(),
+            3,
+            "expected 2 visible line runs plus 1 block ellipsis marker run"
+        );
+        assert!(
+            recorder.0.iter().all(|c| c.pixel_snap == snap),
+            "all clamped text and ellipsis runs must preserve GlyphPixelSnap"
+        );
     }
 
     #[derive(Default)]
