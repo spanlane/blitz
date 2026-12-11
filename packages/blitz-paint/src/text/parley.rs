@@ -20,6 +20,38 @@ use crate::text_decorations::{
 };
 use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
 
+/// Compute the accumulated `opacity` across inline ancestor elements strictly
+/// below `inline_root_id`.
+///
+/// `inline_root_id`'s own opacity is intentionally excluded because `draw_node`
+/// already applies it as a layer opacity around the entire inline context.
+pub(crate) fn accumulated_inline_opacity(
+    doc: &BaseDocument,
+    node_id: NodeId,
+    inline_root_id: NodeId,
+) -> f32 {
+    let mut opacity = 1.0_f32;
+    let mut current = Some(node_id);
+    while let Some(id) = current {
+        if id == inline_root_id {
+            break;
+        }
+        let Some(node) = doc.get_node(id) else {
+            break;
+        };
+        if let Some(styles) = node.primary_styles()
+            && !styles.clone_display().is_contents()
+        {
+            opacity *= styles.get_effects().opacity.clamp(0.0, 1.0);
+            if opacity <= 0.0 {
+                return 0.0;
+            }
+        }
+        current = node.parent;
+    }
+    opacity
+}
+
 /// Draw the backgrounds of inline elements (e.g. `<span style="background: ...">`).
 ///
 /// Each glyph run carries the node id of the innermost inline element it belongs to
@@ -47,6 +79,11 @@ pub fn draw_inline_backgrounds<'a>(
                 continue;
             }
 
+            let inline_opacity = accumulated_inline_opacity(doc, node_id, inline_root_id);
+            if inline_opacity <= 0.0 {
+                continue;
+            }
+
             let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
                 continue;
             };
@@ -56,8 +93,9 @@ pub fn draw_inline_backgrounds<'a>(
                 .get_background()
                 .background_color
                 .resolve_to_absolute(&current_color)
-                .as_srgb_color();
-            if bg_color == Color::TRANSPARENT {
+                .as_srgb_color()
+                .multiply_alpha(inline_opacity);
+            if bg_color.components[3] <= 0.0 {
                 continue;
             }
 
@@ -360,7 +398,13 @@ pub(crate) fn stroke_text_with_overflow<'a>(
                 .count();
             stack.truncate(shared);
             for &node_id in &path_scratch[shared..] {
-                let entry = resolve_decoration_entry(doc, node_id, stack.last(), scale);
+                let entry = resolve_decoration_entry(
+                    doc,
+                    node_id,
+                    inline_root_id,
+                    stack.last(),
+                    scale,
+                );
                 stack.push(entry);
             }
 
@@ -368,12 +412,14 @@ pub(crate) fn stroke_text_with_overflow<'a>(
             // top): both inherit, so the innermost inline element already carries the
             // right values. Shadows are not part of a `background-clip: text` mask, so
             // they are dropped when the brush is overridden.
-            let (fill_color, shadows) = stack
+            let (fill_color, shadows, inline_opacity) = stack
                 .last()
-                .map(|e| (e.fill_color, e.text_shadows.clone()))
-                .unwrap_or((Color::BLACK, None));
-            let fill_color = brush_override.unwrap_or(fill_color);
-            let shadows = shadows.filter(|_| brush_override.is_none());
+                .map(|e| (e.fill_color, e.text_shadows.clone(), e.inline_opacity))
+                .unwrap_or((Color::BLACK, None, 1.0));
+            let fill_color = brush_override
+                .map(|c| c.multiply_alpha(inline_opacity))
+                .unwrap_or(fill_color);
+            let shadows = shadows.filter(|_| brush_override.is_none() && inline_opacity > 0.0);
             line_has_shadows |= shadows.is_some();
             run_records.push(RunRecord {
                 fill_color,
@@ -1170,5 +1216,232 @@ mod tests {
                 "all clamped text and ellipsis runs must preserve GlyphPixelSnap"
             );
         }
+    }
+
+    #[derive(Default)]
+    struct PaintColorRecorder {
+        glyph_colors: Vec<Color>,
+        fill_colors: Vec<Color>,
+    }
+    impl anyrender::RenderContext for PaintColorRecorder {}
+    impl anyrender::PaintScene for PaintColorRecorder {
+        fn reset(&mut self) {
+            self.glyph_colors.clear();
+            self.fill_colors.clear();
+        }
+        fn push_layer(
+            &mut self,
+            _: peniko::Fill,
+            _: impl Into<peniko::BlendMode>,
+            _: f32,
+            _: Affine,
+            _: &impl kurbo::Shape,
+            _: Option<std::sync::Arc<anyrender::Filter>>,
+            _: Option<std::sync::Arc<anyrender::Filter>>,
+        ) {
+        }
+        fn push_clip_layer(&mut self, _: peniko::Fill, _: Affine, _: &impl kurbo::Shape) {}
+        fn push_mask_layer(
+            &mut self,
+            _: peniko::Fill,
+            _: anyrender::MaskMode,
+            _: Affine,
+            _: &impl kurbo::Shape,
+        ) {
+        }
+        fn pop_layer(&mut self) {}
+        fn stroke<'a>(
+            &mut self,
+            _: &kurbo::Stroke,
+            _: Affine,
+            _: impl Into<anyrender::PaintRef<'a>>,
+            _: Option<Affine>,
+            _: &impl kurbo::Shape,
+            _: AntiAliasing,
+        ) {
+        }
+        fn fill<'a>(
+            &mut self,
+            _: peniko::Fill,
+            _: Affine,
+            brush: impl Into<anyrender::PaintRef<'a>>,
+            _: Option<Affine>,
+            _: &impl kurbo::Shape,
+            _: AntiAliasing,
+        ) {
+            if let anyrender::PaintRef::Solid(color) = brush.into() {
+                self.fill_colors.push(color);
+            }
+        }
+        fn draw_glyphs<'a, 's: 'a>(
+            &'s mut self,
+            _: &'a peniko::FontData,
+            _: f32,
+            _: GlyphPixelSnap,
+            _: &'a [anyrender::NormalizedCoord],
+            _: kurbo::Vec2,
+            _: impl Into<peniko::StyleRef<'a>>,
+            brush: impl Into<anyrender::PaintRef<'a>>,
+            _: f32,
+            _: Affine,
+            _: Option<Affine>,
+            _: impl Iterator<Item = anyrender::Glyph> + Clone,
+            _: AntiAliasing,
+        ) {
+            if let anyrender::PaintRef::Solid(color) = brush.into() {
+                self.glyph_colors.push(color);
+            }
+        }
+        fn draw_box_shadow(
+            &mut self,
+            _: Affine,
+            _: &anyrender::NonUniformRoundedRect,
+            _: kurbo::Vec2,
+            _: f64,
+            _: f64,
+            _: peniko::Color,
+            _: anyrender::BoxShadowKind,
+        ) {
+        }
+    }
+
+    #[test]
+    fn inline_span_opacity_accumulates_without_doubling_inline_root() {
+        let font_data = include_bytes!("../../../blitz-dom/assets/moz-bullet-font.otf");
+        let html = r#"<!doctype html>
+            <html><body style="margin:0;">
+                <div id="root" style="opacity: 0.5; color: rgb(255, 0, 0); font-size: 16px;">&#x2022;<span id="zero" style="opacity: 0; background: rgb(0, 255, 0); text-decoration: underline; text-shadow: 1px 1px rgb(0, 0, 255);">&#x2022;</span><span id="half" style="opacity: 0.5; background: rgb(0, 255, 0); text-decoration: underline; text-shadow: 1px 1px rgb(0, 0, 255);">&#x2022;</span><span style="opacity: 0.5;"><span id="nested" style="opacity: 0.5; background: rgb(0, 0, 255);">&#x2022;</span></span></div>
+            </body></html>"#;
+        let mut doc = blitz_html::HtmlDocument::from_html(
+            html,
+            blitz_dom::DocumentConfig {
+                font_ctx: Some(blitz_dom::build_single_font_ctx(font_data)),
+                viewport: Some(blitz_traits::shell::Viewport::new(
+                    400,
+                    200,
+                    1.0,
+                    blitz_traits::shell::ColorScheme::Light,
+                )),
+                ..Default::default()
+            },
+        );
+        doc.resolve_at_time_origin();
+
+        let root_id = doc.query_selector("#root").unwrap().unwrap();
+        let zero_id = doc.query_selector("#zero").unwrap().unwrap();
+        let half_id = doc.query_selector("#half").unwrap().unwrap();
+        let nested_id = doc.query_selector("#nested").unwrap().unwrap();
+
+        assert_eq!(accumulated_inline_opacity(&doc, root_id, root_id), 1.0);
+        assert_eq!(accumulated_inline_opacity(&doc, zero_id, root_id), 0.0);
+        assert!((accumulated_inline_opacity(&doc, half_id, root_id) - 0.5).abs() < 1e-6);
+        assert!((accumulated_inline_opacity(&doc, nested_id, root_id) - 0.25).abs() < 1e-6);
+
+        let text_layout = doc
+            .get_node(root_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+
+        // Inline backgrounds: `#zero` skipped, `#half` gets 0.5 alpha, `#nested` gets 0.25 alpha.
+        let mut bg_recorder = PaintColorRecorder::default();
+        draw_inline_backgrounds(
+            &mut bg_recorder,
+            text_layout.layout.lines(),
+            &doc,
+            Affine::IDENTITY,
+            root_id,
+        );
+        assert_eq!(
+            bg_recorder.fill_colors.len(),
+            2,
+            "expected only #half and #nested inline backgrounds (#zero must be skipped)"
+        );
+        assert!(
+            (bg_recorder.fill_colors[0].components[3] - 0.5).abs() < 1e-6,
+            "expected #half background alpha 0.5, got {}",
+            bg_recorder.fill_colors[0].components[3]
+        );
+        assert!(
+            (bg_recorder.fill_colors[1].components[3] - 0.25).abs() < 1e-6,
+            "expected #nested background alpha 0.25, got {}",
+            bg_recorder.fill_colors[1].components[3]
+        );
+
+        // Text glyphs, shadows, and decorations:
+        // - `#zero` must emit 0 glyph draws, 0 shadow draws, and 0 decoration fills
+        // - `#root` own text must keep alpha 1.0 (inline root opacity is applied by `draw_node`)
+        // - `#half` must halve text fill, text shadow, and decoration alpha to 0.5
+        // - `#nested` must accumulate nested inline opacities to 0.25
+        let mut text_recorder = PaintColorRecorder::default();
+        let mut ctx = DrawTextContext::default();
+        stroke_text(
+            &mut text_recorder,
+            text_layout.layout.lines(),
+            &doc,
+            Affine::IDENTITY,
+            1.0,
+            root_id,
+            &mut ctx,
+        );
+
+        // Pass 2 (shadow for #half) + Pass 3 (root @ 1.0, #half @ 0.5, #nested @ 0.25) = 4 draws.
+        assert_eq!(
+            text_recorder.glyph_colors.len(),
+            4,
+            "expected 1 shadow + 3 visible glyph draws (#zero skipped), got {:?}",
+            text_recorder.glyph_colors
+        );
+        // Shadow draw (blue, alpha 0.5)
+        assert!(
+            text_recorder.glyph_colors[0].components[2] > 0.9
+                && (text_recorder.glyph_colors[0].components[3] - 0.5).abs() < 1e-6,
+            "expected #half shadow blue @ 0.5 alpha, got {:?}",
+            text_recorder.glyph_colors[0]
+        );
+        // Root direct text (red, alpha 1.0 — NOT doubled by #root's opacity: 0.5)
+        assert!(
+            text_recorder.glyph_colors[1].components[0] > 0.9
+                && (text_recorder.glyph_colors[1].components[3] - 1.0).abs() < 1e-6,
+            "expected #root text red @ 1.0 alpha, got {:?}",
+            text_recorder.glyph_colors[1]
+        );
+        // #half text (red, alpha 0.5)
+        assert!(
+            text_recorder.glyph_colors[2].components[0] > 0.9
+                && (text_recorder.glyph_colors[2].components[3] - 0.5).abs() < 1e-6,
+            "expected #half text red @ 0.5 alpha, got {:?}",
+            text_recorder.glyph_colors[2]
+        );
+        // #nested text (red, alpha 0.25)
+        assert!(
+            text_recorder.glyph_colors[3].components[0] > 0.9
+                && (text_recorder.glyph_colors[3].components[3] - 0.25).abs() < 1e-6,
+            "expected #nested text red @ 0.25 alpha, got {:?}",
+            text_recorder.glyph_colors[3]
+        );
+
+        // Decorations: 1 shadow underline (blue @ 0.5) + 1 underline for #half (red @ 0.5); #zero skipped.
+        assert_eq!(
+            text_recorder.fill_colors.len(),
+            2,
+            "expected 1 shadow decoration + 1 #half decoration (#zero skipped), got {:?}",
+            text_recorder.fill_colors
+        );
+        assert!(
+            text_recorder.fill_colors[0].components[2] > 0.9
+                && (text_recorder.fill_colors[0].components[3] - 0.5).abs() < 1e-6,
+            "expected #half shadow decoration blue @ 0.5 alpha, got {:?}",
+            text_recorder.fill_colors[0]
+        );
+        assert!(
+            text_recorder.fill_colors[1].components[0] > 0.9
+                && (text_recorder.fill_colors[1].components[3] - 0.5).abs() < 1e-6,
+            "expected #half decoration red @ 0.5 alpha, got {:?}",
+            text_recorder.fill_colors[1]
+        );
     }
 }

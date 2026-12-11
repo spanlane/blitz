@@ -112,6 +112,13 @@ impl ResolvedDecoration {
 /// consecutive runs doesn't re-resolve them.
 pub(crate) struct DecorationStackEntry {
     pub(crate) node_id: NodeId,
+    /// Accumulated `opacity` of inline elements strictly below `inline_root_id`.
+    /// Nodes at or above `inline_root_id` stay at `1.0` because `draw_node` already
+    /// applies their layer opacity.
+    pub(crate) inline_opacity: f32,
+    /// Whether this entry is at or below `inline_root_id`, so its children are
+    /// inline descendants whose `opacity` must be accumulated here.
+    pub(crate) inside_inline_root: bool,
     /// This node's (inherited) text fill colour, used for the glyphs of runs whose
     /// innermost node is this one.
     pub(crate) fill_color: Color,
@@ -142,17 +149,36 @@ impl ResolvedTextShadow {
 pub(crate) fn resolve_decoration_entry(
     doc: &BaseDocument,
     node_id: NodeId,
+    inline_root_id: NodeId,
     parent: Option<&DecorationStackEntry>,
     scale: f64,
 ) -> DecorationStackEntry {
+    let is_inline_descendant = parent.is_some_and(|p| p.inside_inline_root);
+    let inside_inline_root = node_id == inline_root_id || is_inline_descendant;
+    let parent_inline_opacity = if is_inline_descendant {
+        parent.map_or(1.0, |p| p.inline_opacity)
+    } else {
+        1.0
+    };
+
     let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
         return DecorationStackEntry {
             node_id,
-            fill_color: Color::BLACK,
+            inline_opacity: parent_inline_opacity,
+            inside_inline_root,
+            fill_color: Color::BLACK.multiply_alpha(parent_inline_opacity),
             decoration: None,
             text_shadows: None,
         };
     };
+
+    let is_contents = styles.clone_display().is_contents();
+    let own_opacity = if is_inline_descendant && !is_contents {
+        styles.get_effects().opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let inline_opacity = parent_inline_opacity * own_opacity;
 
     let itext = styles.get_inherited_text();
     let text = styles.get_text();
@@ -160,11 +186,12 @@ pub(crate) fn resolve_decoration_entry(
     let fill_color = itext
         ._webkit_text_fill_color
         .resolve_to_absolute(&itext.color)
-        .as_srgb_color();
+        .as_srgb_color()
+        .multiply_alpha(inline_opacity);
 
     // `text-shadow` inherits, so the run's innermost node carries the effective list.
     // Lengths are in CSS pixels; glyph runs are laid out in device pixels, so scale here.
-    let text_shadows = (!itext.text_shadow.0.is_empty()).then(|| {
+    let text_shadows = (inline_opacity > 0.0 && !itext.text_shadow.0.is_empty()).then(|| {
         itext
             .text_shadow
             .0
@@ -180,7 +207,8 @@ pub(crate) fn resolve_decoration_entry(
                 color: shadow
                     .color
                     .resolve_to_absolute(&itext.color)
-                    .as_srgb_color(),
+                    .as_srgb_color()
+                    .multiply_alpha(inline_opacity),
             })
             .collect::<Arc<[_]>>()
     });
@@ -198,34 +226,37 @@ pub(crate) fn resolve_decoration_entry(
     let line = text.text_decoration_line;
     // Decorations propagate through the box tree, and a `display: contents` element
     // generates no box, so its decorations have no effect on descendants.
-    let is_contents = styles.clone_display().is_contents();
-    let decoration = (!is_contents && line.intersects(drawn_lines)).then(|| {
-        // `text-decoration-color: currentColor` (the initial value) resolves against
-        // the decorating box's own colour, not the descendant run's.
-        let color = text
-            .text_decoration_color
-            .as_absolute()
-            .map(ToColorColor::as_color_color)
-            .unwrap_or(text_color);
+    let decoration = (!is_contents && inline_opacity > 0.0 && line.intersects(drawn_lines))
+        .then(|| {
+            // `text-decoration-color: currentColor` (the initial value) resolves against
+            // the decorating box's own colour, not the descendant run's.
+            let color = text
+                .text_decoration_color
+                .as_absolute()
+                .map(ToColorColor::as_color_color)
+                .unwrap_or(text_color)
+                .multiply_alpha(inline_opacity);
 
-        ResolvedDecoration {
-            line,
-            style: text.text_decoration_style,
-            color,
-            thickness: text.text_decoration_thickness.clone(),
-            underline_offset: itext.text_underline_offset.non_auto(),
-            underline_under: itext
-                .text_underline_position
-                .contains(TextUnderlinePosition::UNDER),
-            underline_from_font: itext
-                .text_underline_position
-                .contains(TextUnderlinePosition::FROM_FONT),
-            inset: text.text_decoration_inset.clone(),
-        }
-    });
+            ResolvedDecoration {
+                line,
+                style: text.text_decoration_style,
+                color,
+                thickness: text.text_decoration_thickness.clone(),
+                underline_offset: itext.text_underline_offset.non_auto(),
+                underline_under: itext
+                    .text_underline_position
+                    .contains(TextUnderlinePosition::UNDER),
+                underline_from_font: itext
+                    .text_underline_position
+                    .contains(TextUnderlinePosition::FROM_FONT),
+                inset: text.text_decoration_inset.clone(),
+            }
+        });
 
     DecorationStackEntry {
         node_id,
+        inline_opacity,
+        inside_inline_root,
         fill_color,
         decoration,
         text_shadows,
@@ -536,11 +567,15 @@ pub(crate) fn flush_line_decorations(
         if width <= 0.0 {
             continue;
         }
+        let color = brush_override.unwrap_or(deco.color);
+        if color.components[3] <= 0.0 {
+            continue;
+        }
         let clip = shadow_clip.filter(|clip| acc.min_x < clip.x0 || acc.max_x > clip.x1);
         if let Some(clip) = &clip {
             scene.push_clip_layer(Fill::NonZero, transform, clip);
         }
-        let brush = anyrender::Paint::from(brush_override.unwrap_or(deco.color));
+        let brush = anyrender::Paint::from(color);
 
         // `text-decoration-inset` shortens (or, when negative, extends) the line from the
         // inline-start/end edges. Percentages resolve against the decoration line length
