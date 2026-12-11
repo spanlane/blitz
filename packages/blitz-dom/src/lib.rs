@@ -106,7 +106,7 @@ pub use caret::DEFAULT_CARET_BLINK_INTERVAL;
 pub use config::{DocumentConfig, StyleThreading};
 pub use document::{
     BaseDocument, BoundingRect, DocGuard, DocGuardMut, Document, EventCaptureHook, FocusOptions,
-    FocusSource, PlainDocument, QueuedAnimationEvent,
+    FocusSource, PlainDocument,
 };
 pub use markup5ever::{
     LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName, local_name,

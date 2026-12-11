@@ -39,7 +39,7 @@ use crate::{
 impl BaseDocument {
     /// Start a new frame at `now` (on the same clock as the document's
     /// [`time_origin`](Self::time_origin)), then restyle and relayout the tree with
-    /// animations sampled at `now`.
+    /// animations (including smooth scrolls and flings) sampled at `now`.
     ///
     /// Embedders should call this once per frame, before painting it.
     pub fn resolve_frame(&mut self, now: Timestamp) {
@@ -96,18 +96,13 @@ impl BaseDocument {
             self.pending_critical_resources.len()
         );
 
-        self.last_animation_time = current_time_for_animations;
-        self.resolve_generation = self.resolve_generation.wrapping_add(1);
-
         self.resolve_scroll_animation();
+        self.wheel_gesture.resolve_end(self.frame_time);
 
-        // Drop scrollbar-activity entries whose fade-out has finished (also
-        // sheds entries for removed nodes).
-        {
-            use crate::node::scrollbar::{FADE_DELAY, FADE_DURATION};
-            self.scrollbar_activity
-                .retain(|_, last| last.elapsed() < FADE_DELAY + FADE_DURATION);
-        }
+        // Resolve overlay scrollbar opacities for this frame, dropping entries whose
+        // fade-out has finished (which also sheds entries for removed nodes).
+        let now = self.frame_time();
+        self.scrollbar_activity.retain(|_, fade| fade.advance(now));
 
         debug_timer!(timer, feature = "log-phase-times");
 

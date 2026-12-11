@@ -20,6 +20,7 @@ const KEYBOARD_SCROLL_LINE_STEP: f64 = 40.0;
 const KEYBOARD_SCROLL_PAGE_FACTOR: f64 = 0.875;
 
 pub(super) enum KeyboardOrTextInputEvent {
+    KeyDown(BlitzKeyEvent),
     KeyPress(BlitzKeyEvent),
     AppleStandardKeyBinding(SmolStr),
 }
@@ -30,7 +31,7 @@ pub(crate) fn handle_key_or_input_event(
     event: KeyboardOrTextInputEvent,
     timestamp: Timestamp,
 ) {
-    if let KeyboardOrTextInputEvent::KeyPress(event) = &event {
+    if let KeyboardOrTextInputEvent::KeyDown(event) = &event {
         if event.is_composing {
             return;
         }
@@ -73,6 +74,12 @@ pub(crate) fn handle_key_or_input_event(
                 }
             }
         }
+
+        // Text insertion is the default action of the `keypress` event
+        if event.generates_keypress() {
+            doc.queue_ua_event(target, DomEventData::KeyPress(event.clone()), timestamp);
+            return;
+        }
     }
 
     if let Some(node_id) = doc.focus_node_id {
@@ -94,11 +101,17 @@ pub(crate) fn handle_key_or_input_event(
                     .and_then(|el| el.text_input_data_mut())
                     .unwrap();
                 match event {
+                    KeyboardOrTextInputEvent::KeyDown(blitz_key_event) => input_data
+                        .apply_keydown_event(
+                            &mut doc.font_ctx.lock().unwrap(),
+                            &mut doc.layout_ctx,
+                            &*doc.shell_provider,
+                            blitz_key_event,
+                        ),
                     KeyboardOrTextInputEvent::KeyPress(blitz_key_event) => input_data
                         .apply_keypress_event(
                             &mut doc.font_ctx.lock().unwrap(),
                             &mut doc.layout_ctx,
-                            &*doc.shell_provider,
                             blitz_key_event,
                         ),
                     KeyboardOrTextInputEvent::AppleStandardKeyBinding(command) => input_data
@@ -171,7 +184,9 @@ pub(crate) fn handle_key_or_input_event(
         }
     }
 
-    if let KeyboardOrTextInputEvent::KeyPress(key_event) = &event {
+    if let KeyboardOrTextInputEvent::KeyDown(key_event)
+    | KeyboardOrTextInputEvent::KeyPress(key_event) = &event
+    {
         handle_keyboard_scroll(doc, key_event, timestamp);
     }
 }
@@ -454,5 +469,5 @@ fn implicit_form_submission(doc: &mut BaseDocument, text_target: NodeId, timesta
         return;
     }
 
-    doc.queue_submit_form(form_owner_id, None);
+    doc.queue_submit_form(form_owner_id, None, timestamp);
 }

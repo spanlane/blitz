@@ -3,7 +3,8 @@ use blitz_traits::{
     node_id::NodeId,
     time::Timestamp,
 };
-use web_time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use crate::{
     BaseDocument,
@@ -24,12 +25,19 @@ pub(crate) enum WheelAxes {
 enum WheelGesturePhase {
     #[default]
     Idle,
-    Active {
-        recent: (f64, f64),
-    },
+    /// A gesture is under way. `recent` is how far it has moved along each axis, counting
+    /// each event's movement for less as newer events arrive.
+    Active { recent: (f64, f64) },
+    /// The fingers have lifted from a gesture. Momentum scrolling that follows directly
+    /// carries on from its recent movement.
+    /// Unless momentum starts, the gesture ends at `ends_at`.
     Lifted {
         recent: (f64, f64),
+        ends_at: Timestamp,
     },
+    /// A wheel which reports no gesture start or end has scrolled, and may scroll again
+    /// until `ends_at`, [`UNPHASED_WHEEL_END_DELAY`] after its last event.
+    Unphased { ends_at: Timestamp },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +64,28 @@ pub(crate) struct WheelGesture {
 }
 
 impl WheelGesture {
+    pub(crate) fn is_idle(&self) -> bool {
+        matches!(self.phase, WheelGesturePhase::Idle)
+    }
+
+    /// End the gesture once the frame time `now` reaches its `ends_at`.
+    pub(crate) fn resolve_end(&mut self, now: Timestamp) {
+        if self.ends_at().is_some_and(|ends_at| now >= ends_at) {
+            self.phase = WheelGesturePhase::Idle;
+            self.clear_target_latch();
+        }
+    }
+
+    /// When the gesture is taken to have ended, when no event will report its end.
+    pub(crate) fn ends_at(&self) -> Option<Timestamp> {
+        match self.phase {
+            WheelGesturePhase::Lifted { ends_at, .. } | WheelGesturePhase::Unphased { ends_at } => {
+                Some(ends_at)
+            }
+            WheelGesturePhase::Idle | WheelGesturePhase::Active { .. } => None,
+        }
+    }
+
     /// An event locks to an axis when the recent movement along that axis is at least this
     /// many times the movement along the other.
     const LOCK_RATIO: f64 = 2.0;
@@ -120,7 +150,10 @@ impl WheelGesture {
             .is_some_and(|t| doc.is_valid_scroll_target(t));
 
         if event.source == BlitzWheelSource::Wheel {
-            if !matches!(self.phase, WheelGesturePhase::Idle) {
+            if !matches!(
+                self.phase,
+                WheelGesturePhase::Idle | WheelGesturePhase::Unphased { .. }
+            ) {
                 return false;
             }
             if !self.is_wheel_burst_active(Instant::now(), event.client_x(), event.client_y()) {
@@ -136,7 +169,7 @@ impl WheelGesture {
                 event.phase == BlitzWheelPhase::Started
                     && event.source == BlitzWheelSource::Momentum
             }
-            WheelGesturePhase::Idle => false,
+            WheelGesturePhase::Idle | WheelGesturePhase::Unphased { .. } => false,
         };
         continuing_gesture && (has_valid_x || has_valid_y)
     }
@@ -155,7 +188,10 @@ impl WheelGesture {
         let (cx, cy) = (event.client_x(), event.client_y());
 
         if event.source == BlitzWheelSource::Wheel {
-            if !matches!(self.phase, WheelGesturePhase::Idle) {
+            if !matches!(
+                self.phase,
+                WheelGesturePhase::Idle | WheelGesturePhase::Unphased { .. }
+            ) {
                 self.phase = WheelGesturePhase::Idle;
                 self.clear_target_latch();
             }
@@ -180,7 +216,9 @@ impl WheelGesture {
                 self.last_pointer = Some((cx, cy));
             } else if matches!(
                 self.phase,
-                WheelGesturePhase::Idle | WheelGesturePhase::Lifted { .. }
+                WheelGesturePhase::Idle
+                    | WheelGesturePhase::Lifted { .. }
+                    | WheelGesturePhase::Unphased { .. }
             ) && !continuing_momentum
             {
                 self.clear_target_latch();
@@ -196,8 +234,8 @@ impl WheelGesture {
 
     /// Place a wheel event consumed outside [`handle_wheel`] in the gesture, keeping any
     /// active target latch alive until the gesture ends.
-    pub(crate) fn track(&mut self, event: &BlitzWheelEvent) -> WheelAxes {
-        let (axes, mode) = self.track_event(event, false);
+    pub(crate) fn track(&mut self, event: &BlitzWheelEvent, timestamp: Timestamp) -> WheelAxes {
+        let (axes, mode) = self.track_event(event, false, timestamp);
         if matches!(mode, LatchMode::Gesture { ends: true }) {
             self.clear_target_latch();
         }
@@ -206,8 +244,12 @@ impl WheelGesture {
 
     /// Place a default-prevented wheel event in the gesture, returning the axes its default
     /// scroll would move and clearing any latched target.
-    pub(crate) fn track_prevented(&mut self, event: &BlitzWheelEvent) -> WheelAxes {
-        let (axes, _) = self.track_event(event, true);
+    pub(crate) fn track_prevented(
+        &mut self,
+        event: &BlitzWheelEvent,
+        timestamp: Timestamp,
+    ) -> WheelAxes {
+        let (axes, _) = self.track_event(event, true, timestamp);
         self.clear_target_latch();
         axes
     }
@@ -216,12 +258,22 @@ impl WheelGesture {
         &mut self,
         event: &BlitzWheelEvent,
         default_prevented: bool,
+        timestamp: Timestamp,
     ) -> (WheelAxes, LatchMode) {
+        let unphased = WheelGesturePhase::Unphased {
+            ends_at: timestamp + UNPHASED_WHEEL_END_DELAY,
+        };
         if event.source == BlitzWheelSource::Wheel {
-            if !matches!(self.phase, WheelGesturePhase::Idle) {
-                self.phase = WheelGesturePhase::Idle;
+            if !matches!(
+                self.phase,
+                WheelGesturePhase::Idle | WheelGesturePhase::Unphased { .. }
+            ) {
                 self.clear_target_latch();
             }
+            self.phase = match event.phase {
+                BlitzWheelPhase::Moved => unphased,
+                _ => WheelGesturePhase::Idle,
+            };
             let now = Instant::now();
             let (cx, cy) = (event.client_x(), event.client_y());
             if !self.is_wheel_burst_active(now, cx, cy) {
@@ -232,7 +284,7 @@ impl WheelGesture {
 
         let started = event.phase == BlitzWheelPhase::Started;
         let recent = match self.phase {
-            WheelGesturePhase::Lifted { recent }
+            WheelGesturePhase::Lifted { recent, .. }
                 if started && event.source == BlitzWheelSource::Momentum =>
             {
                 recent
@@ -242,8 +294,13 @@ impl WheelGesture {
                 (0.0, 0.0)
             }
             WheelGesturePhase::Active { recent } => recent,
-            WheelGesturePhase::Idle | WheelGesturePhase::Lifted { .. } => {
-                self.phase = WheelGesturePhase::Idle;
+            WheelGesturePhase::Idle
+            | WheelGesturePhase::Lifted { .. }
+            | WheelGesturePhase::Unphased { .. } => {
+                self.phase = match event.phase {
+                    BlitzWheelPhase::Moved => unphased,
+                    _ => WheelGesturePhase::Idle,
+                };
                 self.clear_target_latch();
                 return (WheelAxes::Both, LatchMode::Ungestured);
             }
@@ -263,7 +320,10 @@ impl WheelGesture {
         let mut ends = false;
         self.phase = match event.phase {
             BlitzWheelPhase::Ended if event.source == BlitzWheelSource::Finger => {
-                WheelGesturePhase::Lifted { recent: (x, y) }
+                WheelGesturePhase::Lifted {
+                    recent: (x, y),
+                    ends_at: timestamp + MOMENTUM_START_DELAY,
+                }
             }
             BlitzWheelPhase::Ended | BlitzWheelPhase::Cancelled => {
                 ends = true;
@@ -279,6 +339,11 @@ impl WheelGesture {
         (axes, LatchMode::Gesture { ends })
     }
 }
+
+/// How long after fingers lift from a trackpad momentum scrolling may still start
+const MOMENTUM_START_DELAY: Duration = Duration::from_millis(100);
+/// How long after the last event a wheel gesture without phases is taken to have ended
+const UNPHASED_WHEEL_END_DELAY: Duration = Duration::from_millis(500);
 
 /// How far (in CSS pixels) a wheel event scrolls for each line of its delta.
 const WHEEL_LINE_PX: f64 = 20.0;
@@ -372,7 +437,7 @@ pub(crate) fn handle_wheel(
         return;
     }
     let (raw_x, raw_y) = event.delta.to_pixels(WHEEL_LINE_PX);
-    let (axes, mode) = doc.wheel_gesture.track_event(&event, false);
+    let (axes, mode) = doc.wheel_gesture.track_event(&event, false, timestamp);
     let (scroll_x, scroll_y) = match axes {
         WheelAxes::Both => (raw_x, raw_y),
         WheelAxes::Horizontal => (raw_x, 0.0),

@@ -207,11 +207,6 @@ impl DioxusDocument {
 
         self.vdom_state.queued_mounted_events = queued_mounted_events;
     }
-
-    /// Flush and dispatch any pending animation or transition events to the VirtualDom
-    pub fn flush_animation_events(&mut self) {
-        <Self as Document>::flush_animation_events(self);
-    }
 }
 
 // Implement DocumentLike and required traits for DioxusDocument
@@ -281,16 +276,6 @@ impl Document for DioxusDocument {
         let mut driver = EventDriver::new(&mut self.inner, handler);
         driver.handle_ui_event(event);
     }
-
-    fn flush_animation_events(&mut self) {
-        let handler = DioxusEventHandler {
-            vdom: &mut self.vdom,
-            vdom_state: &mut self.vdom_state,
-            doc_handle: Rc::downgrade(&self.inner),
-        };
-        let mut driver = EventDriver::new(&mut self.inner, handler);
-        driver.flush_animation_events();
-    }
 }
 
 impl DioxusDocument {
@@ -350,6 +335,7 @@ impl EventHandler for DioxusEventHandler<'_> {
             | DomEventData::MouseOver(mevent)
             | DomEventData::MouseOut(mevent)
             | DomEventData::Click(mevent)
+            | DomEventData::AuxClick(mevent)
             | DomEventData::ContextMenu(mevent)
             | DomEventData::DoubleClick(mevent) => {
                 Some(wrap_event_data(NativePointerData::with_target(
@@ -368,6 +354,18 @@ impl EventHandler for DioxusEventHandler<'_> {
 
             DomEventData::Scroll(sevent) | DomEventData::ScrollEnd(sevent) => {
                 Some(wrap_event_data(NativeScrollData(sevent.clone())))
+            }
+            DomEventData::AnimationStart(aevent)
+            | DomEventData::AnimationIteration(aevent)
+            | DomEventData::AnimationEnd(aevent)
+            | DomEventData::AnimationCancel(aevent) => {
+                Some(wrap_event_data(NativeAnimationData(aevent.clone())))
+            }
+            DomEventData::TransitionRun(tevent)
+            | DomEventData::TransitionStart(tevent)
+            | DomEventData::TransitionEnd(tevent)
+            | DomEventData::TransitionCancel(tevent) => {
+                Some(wrap_event_data(NativeTransitionData(tevent.clone())))
             }
             DomEventData::Wheel(wevent) => Some(wrap_event_data(NativeWheelData(wevent.clone()))),
             DomEventData::Resize(revent) => Some(wrap_event_data(NativeResizeData(*revent))),
@@ -390,8 +388,10 @@ impl EventHandler for DioxusEventHandler<'_> {
                 }))
             }
             DomEventData::Submit(data) => {
-                let values = data
-                    .entries
+                let entries = doc
+                    .inner()
+                    .construct_form_entry_list(event.target, data.submitter);
+                let values = entries
                     .iter()
                     .map(|Entry { name, value }| {
                         let form_value = match value {
@@ -1005,11 +1005,12 @@ mod tests {
         assert_eq!(role.unwrap().value, "dialog");
     }
 
-    use blitz_dom::QueuedAnimationEvent;
     use blitz_traits::events::{
-        BlitzAnimationEvent, BlitzTransitionEvent, DomEventData, DomEventKind,
+        BlitzAnimationEvent, BlitzTransitionEvent, DomEvent, DomEventData, DomEventKind,
+        EventDispatchSource,
     };
     use blitz_traits::shell::{ColorScheme, Viewport};
+    use blitz_traits::time::Timestamp;
     use dioxus_html::HasTransitionData;
 
     #[allow(dead_code)]
@@ -1087,52 +1088,48 @@ mod tests {
             .unwrap()
             .children[0];
 
-        doc.inner
-            .borrow_mut()
-            .pending_animation_events
-            .push(QueuedAnimationEvent {
-                node_id,
-                event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                    animation_name: "bounce".into(),
-                    elapsed_time: 0.0,
-                    pseudo_element: Default::default(),
-                }),
-            });
-        doc.inner
-            .borrow_mut()
-            .pending_animation_events
-            .push(QueuedAnimationEvent {
-                node_id,
-                event: DomEventData::AnimationIteration(BlitzAnimationEvent {
-                    animation_name: "bounce".into(),
-                    elapsed_time: 0.5,
-                    pseudo_element: Default::default(),
-                }),
-            });
-        doc.inner
-            .borrow_mut()
-            .pending_animation_events
-            .push(QueuedAnimationEvent {
-                node_id,
-                event: DomEventData::AnimationEnd(BlitzAnimationEvent {
-                    animation_name: "bounce".into(),
-                    elapsed_time: 1.0,
-                    pseudo_element: Default::default(),
-                }),
-            });
-        doc.inner
-            .borrow_mut()
-            .pending_animation_events
-            .push(QueuedAnimationEvent {
-                node_id,
-                event: DomEventData::TransitionEnd(BlitzTransitionEvent {
-                    property_name: "opacity".into(),
-                    elapsed_time: 0.25,
-                    pseudo_element: Default::default(),
-                }),
-            });
+        doc.inner.borrow_mut().queue_event(DomEvent::new(
+            node_id,
+            DomEventData::AnimationStart(BlitzAnimationEvent {
+                animation_name: "bounce".into(),
+                elapsed_time: 0.0,
+                pseudo_element: Default::default(),
+            }),
+            EventDispatchSource::UserAgent,
+            Timestamp::ZERO,
+        ));
+        doc.inner.borrow_mut().queue_event(DomEvent::new(
+            node_id,
+            DomEventData::AnimationIteration(BlitzAnimationEvent {
+                animation_name: "bounce".into(),
+                elapsed_time: 0.5,
+                pseudo_element: Default::default(),
+            }),
+            EventDispatchSource::UserAgent,
+            Timestamp::ZERO,
+        ));
+        doc.inner.borrow_mut().queue_event(DomEvent::new(
+            node_id,
+            DomEventData::AnimationEnd(BlitzAnimationEvent {
+                animation_name: "bounce".into(),
+                elapsed_time: 1.0,
+                pseudo_element: Default::default(),
+            }),
+            EventDispatchSource::UserAgent,
+            Timestamp::ZERO,
+        ));
+        doc.inner.borrow_mut().queue_event(DomEvent::new(
+            node_id,
+            DomEventData::TransitionEnd(BlitzTransitionEvent {
+                property_name: "opacity".into(),
+                elapsed_time: 0.25,
+                pseudo_element: Default::default(),
+            }),
+            EventDispatchSource::UserAgent,
+            Timestamp::ZERO,
+        ));
 
-        doc.flush_animation_events();
+        doc.flush_pending_dom_events();
 
         assert_eq!(*log.anim_start.borrow(), vec![("bounce".to_string(), 0.0)]);
         assert_eq!(*log.anim_iter.borrow(), vec![("bounce".to_string(), 0.5)]);
@@ -1140,12 +1137,12 @@ mod tests {
         assert_eq!(*log.trans_end.borrow(), vec![("opacity".to_string(), 0.25)]);
 
         // Second flush to confirm queue was drained and no re-dispatch occurs
-        doc.flush_animation_events();
+        doc.flush_pending_dom_events();
         assert_eq!(log.anim_start.borrow().len(), 1);
         assert_eq!(log.anim_iter.borrow().len(), 1);
         assert_eq!(log.anim_end.borrow().len(), 1);
         assert_eq!(log.trans_end.borrow().len(), 1);
-        assert!(doc.inner.borrow().pending_animation_events.is_empty());
+        assert!(!doc.inner.borrow().has_pending_events());
     }
 
     #[test]
@@ -1171,21 +1168,20 @@ mod tests {
         let anim_start_kind = DomEventKind::AnimationStart.discriminant() as usize;
         assert_eq!(doc.vdom_state.event_handler_counts[anim_start_kind], 0);
 
-        doc.inner
-            .borrow_mut()
-            .pending_animation_events
-            .push(QueuedAnimationEvent {
-                node_id,
-                event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                    animation_name: "bounce".into(),
-                    elapsed_time: 0.0,
-                    pseudo_element: Default::default(),
-                }),
-            });
+        doc.inner.borrow_mut().queue_event(DomEvent::new(
+            node_id,
+            DomEventData::AnimationStart(BlitzAnimationEvent {
+                animation_name: "bounce".into(),
+                elapsed_time: 0.0,
+                pseudo_element: Default::default(),
+            }),
+            EventDispatchSource::UserAgent,
+            Timestamp::ZERO,
+        ));
 
-        assert_eq!(doc.inner.borrow().pending_animation_events.len(), 1);
-        doc.flush_animation_events();
-        assert!(doc.inner.borrow().pending_animation_events.is_empty());
+        assert!(doc.inner.borrow().has_pending_events());
+        doc.flush_pending_dom_events();
+        assert!(!doc.inner.borrow().has_pending_events());
     }
 
     #[derive(Clone, Default)]
@@ -1230,8 +1226,7 @@ mod tests {
             .children[0];
 
         // Settle initial style at t=0.0
-        doc.inner.borrow_mut().resolve_at_frame_time();
-        doc.flush_animation_events();
+        doc.resolve_and_settle(Timestamp::ZERO, None);
         assert!(log.0.borrow().is_empty());
 
         // Trigger transition via mutate().set_style_property
@@ -1241,15 +1236,14 @@ mod tests {
             .set_style_property(div_id, "opacity", "0");
 
         // Resolve at t=0.0: transition begins
-        doc.inner.borrow_mut().resolve_at_frame_time();
-        doc.flush_animation_events();
+        doc.resolve_and_settle(Timestamp::ZERO, None);
         assert!(log.0.borrow().is_empty());
 
-        // Resolve at t=0.1: transition finishes
-        doc.inner.borrow_mut().resolve_frame(
-            blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.1)),
+        // Resolve at t=0.1: transition finishes and dispatches ontransitionend in-frame
+        doc.resolve_and_settle(
+            Timestamp::from_duration(std::time::Duration::from_secs_f64(0.1)),
+            None,
         );
-        doc.flush_animation_events();
 
         // Verify ontransitionend callback received "opacity"
         assert_eq!(*log.0.borrow(), vec!["opacity".to_string()]);

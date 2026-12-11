@@ -1,18 +1,11 @@
 //! Running Stylo's style traversal over a document.
 
-use blitz_traits::SmolStr;
-use blitz_traits::events::{BlitzAnimationEvent, BlitzTransitionEvent, DomEventData};
 use blitz_traits::node_id::NodeId;
-use cssparser::ToCss as _;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
 
 use crate::StyleThreading;
-use crate::document::QueuedAnimationEvent;
 use crate::node::Node;
-use style::animation::{AnimationState, KeyframesIterationState};
 use style::global_style_data::STYLE_THREAD_POOL;
-use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::selector_parser::RestyleDamage;
 use style::{
@@ -32,6 +25,7 @@ use style::{
 };
 use style_traits::values::ToCss as _;
 
+use super::animations::AnimationDriver;
 use super::dom::BlitzNode;
 
 /// Serialises `Parallel` style traversals across documents. Stylo's per-worker
@@ -57,220 +51,8 @@ impl crate::document::BaseDocument {
                 .process_style(BlitzNode(root), Some(&self.snapshots));
         }
 
-        const TIME_EPSILON: f64 = 1e-5;
-        let now_effective = now + TIME_EPSILON;
-
-        // Mark actively animating nodes as dirty
-        let mut sets = self.animations.sets.write();
-        for (key, set) in sets.iter_mut() {
-            let node_id = NodeId::from_u64(key.node.id() as u64);
-
-            // Drop animations belonging to nodes that are no longer in the
-            // document. A removed element is never restyled, so it would never
-            // get a chance to cancel its own animations; an infinite animation
-            // would then keep `has_active_animations` set forever and force a
-            // redraw every frame. Emptying the set here lets the `retain` below
-            // discard it so the flag can clear on this same pass.
-            let in_document = self
-                .nodes
-                .get(node_id)
-                .is_some_and(|node| node.flags.is_in_document());
-            if !in_document {
-                if self.get_node(node_id).is_some() {
-                    let pseudo = match &key.pseudo_element {
-                        Some(p) => SmolStr::new(p.to_css_string()),
-                        None => SmolStr::default(),
-                    };
-                    for animation in set.animations.iter() {
-                        if animation.state == AnimationState::Running
-                            || animation.state == AnimationState::Pending
-                        {
-                            let current_iteration = match animation.iteration_state {
-                                KeyframesIterationState::Finite(current, _) => current,
-                                KeyframesIterationState::Infinite(current) => current,
-                            };
-                            let elapsed = ((current_iteration * animation.duration)
-                                + (now - animation.started_at).max(0.0))
-                                as f32;
-                            self.pending_animation_events.push(QueuedAnimationEvent {
-                                node_id,
-                                event: DomEventData::AnimationCancel(BlitzAnimationEvent {
-                                    animation_name: animation.name.as_str().to_string(),
-                                    elapsed_time: elapsed,
-                                    pseudo_element: pseudo.clone(),
-                                }),
-                            });
-                        }
-                    }
-                    for transition in set.transitions.iter() {
-                        if transition.state == AnimationState::Running
-                            || transition.state == AnimationState::Pending
-                        {
-                            let property_name =
-                                transition.property_animation.property_id().to_css_string();
-                            let elapsed = (now - transition.start_time)
-                                .max(0.0)
-                                .min(transition.property_animation.duration)
-                                as f32;
-                            self.pending_animation_events.push(QueuedAnimationEvent {
-                                node_id,
-                                event: DomEventData::TransitionCancel(BlitzTransitionEvent {
-                                    property_name,
-                                    elapsed_time: elapsed,
-                                    pseudo_element: pseudo.clone(),
-                                }),
-                            });
-                        }
-                    }
-                }
-                set.animations.clear();
-                set.transitions.clear();
-                continue;
-            }
-
-            // Finished `animation-fill-mode: forwards` animations stay in the set
-            // but their values no longer change, so they don't need restyling.
-            if set.needs_animation_ticks() {
-                self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
-            }
-
-            let pseudo = match &key.pseudo_element {
-                Some(p) => SmolStr::new(p.to_css_string()),
-                None => SmolStr::default(),
-            };
-
-            for animation in set.animations.iter_mut() {
-                if animation.state == AnimationState::Pending
-                    && animation.started_at <= now_effective
-                {
-                    animation.state = AnimationState::Running;
-                    let active_duration = match animation.iteration_state {
-                        KeyframesIterationState::Finite(_, max) => max * animation.duration,
-                        KeyframesIterationState::Infinite(_) => {
-                            if animation.duration == 0.0 {
-                                0.0
-                            } else {
-                                f64::INFINITY
-                            }
-                        }
-                    };
-                    let elapsed = (-animation.delay).max(0.0).min(active_duration) as f32;
-                    self.pending_animation_events.push(QueuedAnimationEvent {
-                        node_id,
-                        event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                            animation_name: animation.name.as_str().to_string(),
-                            elapsed_time: elapsed,
-                            pseudo_element: pseudo.clone(),
-                        }),
-                    });
-
-                    if animation.duration == 0.0 || animation.has_ended(now_effective) {
-                        animation.state = AnimationState::Finished;
-                        self.pending_animation_events.push(QueuedAnimationEvent {
-                            node_id,
-                            event: DomEventData::AnimationEnd(BlitzAnimationEvent {
-                                animation_name: animation.name.as_str().to_string(),
-                                elapsed_time: active_duration.max(0.0) as f32,
-                                pseudo_element: pseudo.clone(),
-                            }),
-                        });
-                        continue;
-                    }
-                }
-
-                if animation.state == AnimationState::Running {
-                    let mut iterations_crossed = 0;
-                    let mut last_iteration_elapsed = 0.0f32;
-                    while animation.duration > 0.0 && animation.iterate_if_necessary(now_effective)
-                    {
-                        iterations_crossed += 1;
-                        let current_iteration = match animation.iteration_state {
-                            KeyframesIterationState::Finite(current, _) => current,
-                            KeyframesIterationState::Infinite(current) => current,
-                        };
-                        last_iteration_elapsed = (current_iteration * animation.duration) as f32;
-                    }
-
-                    if animation.has_ended(now_effective) {
-                        animation.state = AnimationState::Finished;
-                        let active_duration = match animation.iteration_state {
-                            KeyframesIterationState::Finite(_, max) => max * animation.duration,
-                            KeyframesIterationState::Infinite(_) => 0.0,
-                        };
-                        self.pending_animation_events.push(QueuedAnimationEvent {
-                            node_id,
-                            event: DomEventData::AnimationEnd(BlitzAnimationEvent {
-                                animation_name: animation.name.as_str().to_string(),
-                                elapsed_time: active_duration as f32,
-                                pseudo_element: pseudo.clone(),
-                            }),
-                        });
-                    } else if iterations_crossed > 0 {
-                        self.pending_animation_events.push(QueuedAnimationEvent {
-                            node_id,
-                            event: DomEventData::AnimationIteration(BlitzAnimationEvent {
-                                animation_name: animation.name.as_str().to_string(),
-                                elapsed_time: last_iteration_elapsed,
-                                pseudo_element: pseudo.clone(),
-                            }),
-                        });
-                    }
-                }
-            }
-
-            for transition in set.transitions.iter_mut() {
-                if transition.state == AnimationState::Pending
-                    && transition.start_time <= now_effective
-                {
-                    transition.state = AnimationState::Running;
-                    let elapsed = if transition.delay < 0.0 {
-                        (-transition.delay).min(transition.property_animation.duration) as f32
-                    } else {
-                        0.0
-                    };
-                    let property_name = transition.property_animation.property_id().to_css_string();
-                    self.pending_animation_events.push(QueuedAnimationEvent {
-                        node_id,
-                        event: DomEventData::TransitionStart(BlitzTransitionEvent {
-                            property_name: property_name.clone(),
-                            elapsed_time: elapsed,
-                            pseudo_element: pseudo.clone(),
-                        }),
-                    });
-
-                    if transition.property_animation.duration == 0.0
-                        || transition.has_ended(now_effective)
-                    {
-                        transition.state = AnimationState::Finished;
-                        self.pending_animation_events.push(QueuedAnimationEvent {
-                            node_id,
-                            event: DomEventData::TransitionEnd(BlitzTransitionEvent {
-                                property_name,
-                                elapsed_time: transition.property_animation.duration as f32,
-                                pseudo_element: pseudo.clone(),
-                            }),
-                        });
-                        continue;
-                    }
-                }
-
-                if transition.state == AnimationState::Running
-                    && transition.has_ended(now_effective)
-                {
-                    transition.state = AnimationState::Finished;
-                    let property_name = transition.property_animation.property_id().to_css_string();
-                    self.pending_animation_events.push(QueuedAnimationEvent {
-                        node_id,
-                        event: DomEventData::TransitionEnd(BlitzTransitionEvent {
-                            property_name,
-                            elapsed_time: transition.property_animation.duration as f32,
-                            pseudo_element: pseudo.clone(),
-                        }),
-                    });
-                }
-            }
-        }
-        drop(sets);
+        let mut animation_driver = AnimationDriver::new(now, self.frame_time);
+        animation_driver.advance(&self.animations, &mut self.nodes);
 
         // `:has()` anchors are found by walking up from the changed elements,
         // which the traversal's snapshot-based invalidation does not do.
@@ -290,7 +72,6 @@ impl crate::document::BaseDocument {
         };
 
         let mut nodes_needing_style_image_flush = Vec::new();
-        let mut zero_duration_animations = Vec::new();
         if let Some(root) = self.try_root_element() {
             let token = RecalcStyle::pre_traverse(BlitzNode(root), &context);
 
@@ -309,8 +90,6 @@ impl crate::document::BaseDocument {
                 style::driver::traverse_dom(&traverser, token, rayon_pool);
                 nodes_needing_style_image_flush =
                     std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
-                zero_duration_animations =
-                    std::mem::take(traverser.zero_duration_animations.get_mut().unwrap());
                 // A subtree that becomes `display: none` skips the out-of-flow pass.
                 // Clear its hoisted lists so rounding won't visit boxes from the
                 // last visible layout that have lost their styles or been removed.
@@ -322,30 +101,6 @@ impl crate::document::BaseDocument {
         self.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);
 
-        for (node_id, name) in zero_duration_animations {
-            if self
-                .completed_zero_duration_animations
-                .insert((node_id, name.clone()))
-            {
-                self.pending_animation_events.push(QueuedAnimationEvent {
-                    node_id,
-                    event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                        animation_name: name.clone(),
-                        elapsed_time: 0.0,
-                        pseudo_element: SmolStr::default(),
-                    }),
-                });
-                self.pending_animation_events.push(QueuedAnimationEvent {
-                    node_id,
-                    event: DomEventData::AnimationEnd(BlitzAnimationEvent {
-                        animation_name: name,
-                        elapsed_time: 0.0,
-                        pseudo_element: SmolStr::default(),
-                    }),
-                });
-            }
-        }
-
         for opaque in self.snapshots.keys() {
             let id = NodeId::from_u64(opaque.id() as u64);
             if let Some(node) = self.nodes.get_mut(id) {
@@ -354,184 +109,12 @@ impl crate::document::BaseDocument {
         }
         self.snapshots.clear();
 
-        let mut sets = self.animations.sets.write();
-        for (key, set) in sets.iter_mut() {
-            let node_id = NodeId::from_u64(key.node.id() as u64);
-            let pseudo = match &key.pseudo_element {
-                Some(p) => SmolStr::new(p.to_css_string()),
-                None => SmolStr::default(),
-            };
-
-            for transition in set.transitions.iter_mut() {
-                if transition.is_new {
-                    let property_name = transition.property_animation.property_id().to_css_string();
-                    let elapsed = if transition.delay < 0.0 {
-                        (-transition.delay).min(transition.property_animation.duration) as f32
-                    } else {
-                        0.0
-                    };
-                    self.pending_animation_events.push(QueuedAnimationEvent {
-                        node_id,
-                        event: DomEventData::TransitionRun(BlitzTransitionEvent {
-                            property_name: property_name.clone(),
-                            elapsed_time: elapsed,
-                            pseudo_element: pseudo.clone(),
-                        }),
-                    });
-                    transition.is_new = false;
-
-                    // Newly created transition with delay <= 0: promote to Running and check Finished at creation pass t0
-                    if transition.state == AnimationState::Pending
-                        && transition.start_time <= now_effective
-                    {
-                        transition.state = AnimationState::Running;
-                        self.pending_animation_events.push(QueuedAnimationEvent {
-                            node_id,
-                            event: DomEventData::TransitionStart(BlitzTransitionEvent {
-                                property_name: property_name.clone(),
-                                elapsed_time: elapsed,
-                                pseudo_element: pseudo.clone(),
-                            }),
-                        });
-
-                        if transition.property_animation.duration == 0.0
-                            || transition.has_ended(now_effective)
-                        {
-                            transition.state = AnimationState::Finished;
-                            self.pending_animation_events.push(QueuedAnimationEvent {
-                                node_id,
-                                event: DomEventData::TransitionEnd(BlitzTransitionEvent {
-                                    property_name,
-                                    elapsed_time: transition.property_animation.duration as f32,
-                                    pseudo_element: pseudo.clone(),
-                                }),
-                            });
-                        }
-                    }
-                }
-
-                if transition.state == AnimationState::Canceled {
-                    let property_name = transition.property_animation.property_id().to_css_string();
-                    let elapsed = (now - transition.start_time)
-                        .max(0.0)
-                        .min(transition.property_animation.duration)
-                        as f32;
-                    self.pending_animation_events.push(QueuedAnimationEvent {
-                        node_id,
-                        event: DomEventData::TransitionCancel(BlitzTransitionEvent {
-                            property_name,
-                            elapsed_time: elapsed,
-                            pseudo_element: pseudo.clone(),
-                        }),
-                    });
-                }
-            }
-
-            for animation in set.animations.iter_mut() {
-                if animation.is_new {
-                    animation.is_new = false;
-
-                    // Newly created animation with delay <= 0: promote to Running and check Finished at creation pass t0
-                    if animation.state == AnimationState::Pending
-                        && animation.started_at <= now_effective
-                    {
-                        animation.state = AnimationState::Running;
-                        let active_duration = match animation.iteration_state {
-                            KeyframesIterationState::Finite(_, max) => max * animation.duration,
-                            KeyframesIterationState::Infinite(_) => {
-                                if animation.duration == 0.0 {
-                                    0.0
-                                } else {
-                                    f64::INFINITY
-                                }
-                            }
-                        };
-                        let elapsed = (-animation.delay).max(0.0).min(active_duration) as f32;
-                        self.pending_animation_events.push(QueuedAnimationEvent {
-                            node_id,
-                            event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                                animation_name: animation.name.as_str().to_string(),
-                                elapsed_time: elapsed,
-                                pseudo_element: pseudo.clone(),
-                            }),
-                        });
-
-                        if animation.duration == 0.0 || animation.has_ended(now_effective) {
-                            animation.state = AnimationState::Finished;
-                            self.pending_animation_events.push(QueuedAnimationEvent {
-                                node_id,
-                                event: DomEventData::AnimationEnd(BlitzAnimationEvent {
-                                    animation_name: animation.name.as_str().to_string(),
-                                    elapsed_time: active_duration.max(0.0) as f32,
-                                    pseudo_element: pseudo.clone(),
-                                }),
-                            });
-                        }
-                    }
-                }
-
-                if animation.state == AnimationState::Canceled {
-                    let current_iteration = match animation.iteration_state {
-                        KeyframesIterationState::Finite(current, _) => current,
-                        KeyframesIterationState::Infinite(current) => current,
-                    };
-                    let elapsed = ((current_iteration * animation.duration)
-                        + (now - animation.started_at).max(0.0))
-                        as f32;
-                    self.pending_animation_events.push(QueuedAnimationEvent {
-                        node_id,
-                        event: DomEventData::AnimationCancel(BlitzAnimationEvent {
-                            animation_name: animation.name.as_str().to_string(),
-                            elapsed_time: elapsed,
-                            pseudo_element: pseudo.clone(),
-                        }),
-                    });
-                }
-            }
-
-            set.clear_canceled_animations();
+        for event in animation_driver.finish(self) {
+            self.pending_events.push(event);
         }
-        let mut finished = Vec::new();
-        sets.retain(|key, state| {
-            let keep = !state.is_empty();
-            if !keep {
-                finished.push(key.node);
-            }
-            keep
-        });
-        // Clear `may_have_animations` on elements whose last set (including
-        // their pseudo-elements' sets) was just removed.
-        for node in finished {
-            if sets.keys().any(|key| key.node == node) {
-                continue;
-            }
-            let node_id = NodeId::from_u64(node.id() as u64);
-            if let Some(data) = self.nodes.get(node_id).and_then(|node| node.element_data()) {
-                data.may_have_animations.store(false, Ordering::Relaxed);
-            }
-        }
-        self.active_animation_nodes.clear();
-        self.active_transition_nodes.clear();
-        for (key, state) in sets.iter() {
-            let node_id = NodeId::from_u64(key.node.id() as u64);
-            if state.animations.iter().any(|animation| {
-                matches!(
-                    animation.state,
-                    AnimationState::Pending | AnimationState::Running
-                )
-            }) {
-                self.active_animation_nodes.insert(node_id);
-            }
-            if state.transitions.iter().any(|transition| {
-                matches!(
-                    transition.state,
-                    AnimationState::Pending | AnimationState::Running
-                )
-            }) {
-                self.active_transition_nodes.insert(node_id);
-            }
-        }
+        let sets = self.animations.sets.read();
         self.has_active_animations = sets.values().any(|state| state.needs_animation_ticks());
+        drop(sets);
 
         // Maybe run garbage collection. Stylo has internal to determine whether to run or not.
         self.stylist.rule_tree().maybe_gc();
@@ -609,7 +192,6 @@ pub struct RecalcStyle<'a> {
     /// dedicated storage on the node (see `flush_image_layers_from_style`)
     /// because their style changed during this traversal.
     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
-    zero_duration_animations: Mutex<Vec<(NodeId, String)>>,
     newly_hidden_nodes: Mutex<Vec<NodeId>>,
 }
 
@@ -618,7 +200,6 @@ impl<'a> RecalcStyle<'a> {
         RecalcStyle {
             context,
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
-            zero_duration_animations: Mutex::new(Vec::new()),
             newly_hidden_nodes: Mutex::new(Vec::new()),
         }
     }
@@ -650,21 +231,6 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             );
             if let Some(style) = data.styles.get_primary() {
                 el.record_out_of_flow(style);
-                let ui = style.get_ui();
-                for (i, name) in ui.animation_name_iter().enumerate() {
-                    if let Some(atom) = name.as_atom() {
-                        let duration = ui.animation_duration_mod(i).seconds();
-                        let delay = ui.animation_delay_mod(i).seconds();
-                        if duration == 0.0 && delay <= 0.0 {
-                            if self.context.stylist.lookup_keyframes(atom, el).is_some() {
-                                self.zero_duration_animations
-                                    .lock()
-                                    .unwrap()
-                                    .push((el.id, atom.as_str().to_string()));
-                            }
-                        }
-                    }
-                }
             }
 
             if !data.damage.is_empty() {

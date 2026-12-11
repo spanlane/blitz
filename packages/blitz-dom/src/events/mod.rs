@@ -99,6 +99,7 @@ fn map_dom_event_to_ui_event(
 
         DomEventData::KeyPress(_) => None,
         DomEventData::Click(_) => None,
+        DomEventData::AuxClick(_) => None,
         DomEventData::ContextMenu(_) => None,
         DomEventData::DoubleClick(_) => None,
         DomEventData::Input(_) | DomEventData::Change(_) => None,
@@ -108,20 +109,20 @@ fn map_dom_event_to_ui_event(
         }
         DomEventData::Scroll(_) => None,
         DomEventData::ScrollEnd(_) => None,
+        DomEventData::AnimationStart(_) => None,
+        DomEventData::AnimationIteration(_) => None,
+        DomEventData::AnimationEnd(_) => None,
+        DomEventData::AnimationCancel(_) => None,
+        DomEventData::TransitionRun(_) => None,
+        DomEventData::TransitionStart(_) => None,
+        DomEventData::TransitionEnd(_) => None,
+        DomEventData::TransitionCancel(_) => None,
         DomEventData::Resize(_) => None,
         DomEventData::Focus(_) => None,
         DomEventData::Blur(_) => None,
         DomEventData::FocusIn(_) => None,
         DomEventData::FocusOut(_) => None,
         DomEventData::Submit(_) => None,
-        DomEventData::AnimationStart(_)
-        | DomEventData::AnimationEnd(_)
-        | DomEventData::AnimationIteration(_)
-        | DomEventData::AnimationCancel(_)
-        | DomEventData::TransitionRun(_)
-        | DomEventData::TransitionStart(_)
-        | DomEventData::TransitionEnd(_)
-        | DomEventData::TransitionCancel(_) => None,
         DomEventData::Load => None,
         DomEventData::Error => None,
 
@@ -161,7 +162,7 @@ pub(crate) fn handle_dom_event(
             // A scroll gesture has to see each of its events to know where it starts and ends.
             DomEventData::Wheel(data) => {
                 if !data.mods.contains(keyboard_types::Modifiers::CONTROL) {
-                    doc.wheel_gesture.track_prevented(data);
+                    doc.wheel_gesture.track_prevented(data, event.timestamp);
                 }
             }
             DomEventData::PointerMove(data) => {
@@ -171,7 +172,7 @@ pub(crate) fn handle_dom_event(
             // The pointer has pressed or lifted whether or not the page wanted the default
             // action.
             DomEventData::PointerDown(data) => {
-                record_pointerdown(doc, data.page_x(), data.page_y());
+                record_pointerdown(doc, data, event.timestamp);
             }
             DomEventData::PointerUp(data) => {
                 handle_pointerup(doc, event.target, Some(event.target), data, true, event.timestamp);
@@ -219,6 +220,7 @@ pub(crate) fn handle_dom_event(
     // in which case we need to update the input's scroll offset afterwards.
     let may_move_text_input_caret = match &event.data {
         DomEventData::KeyDown(_)
+        | DomEventData::KeyPress(_)
         | DomEventData::AppleStandardKeybinding(_)
         | DomEventData::Ime(_)
         | DomEventData::Click(_) => true,
@@ -291,7 +293,7 @@ pub(crate) fn handle_dom_event(
         match &event.data {
             DomEventData::Wheel(data) if handled => {
                 if !data.mods.contains(keyboard_types::Modifiers::CONTROL) {
-                    doc.wheel_gesture.track(data);
+                    doc.wheel_gesture.track(data, event.timestamp);
                 }
                 return;
             }
@@ -317,7 +319,7 @@ pub(crate) fn handle_dom_event(
             // Do nothing (handled in PointerMove)
         }
         DomEventData::PointerDown(event) => {
-            record_pointerdown(doc, event.page_x(), event.page_y());
+            record_pointerdown(doc, event, timestamp);
             handle_pointerdown(doc, target_node_id, event, timestamp);
         }
         DomEventData::MouseDown(_) => {
@@ -339,12 +341,17 @@ pub(crate) fn handle_dom_event(
             handle_key_or_input_event(
                 doc,
                 target_node_id,
-                KeyboardOrTextInputEvent::KeyPress(event.clone()),
+                KeyboardOrTextInputEvent::KeyDown(event.clone()),
                 timestamp,
             );
         }
-        DomEventData::KeyPress(_) => {
-            // Do nothing (no default action)
+        DomEventData::KeyPress(event) => {
+            handle_key_or_input_event(
+                doc,
+                target_node_id,
+                KeyboardOrTextInputEvent::KeyPress(event.clone()),
+                timestamp,
+            );
         }
         DomEventData::KeyUp(event) => {
             handle_keyup_event(doc, target_node_id, &event.clone(), timestamp);
@@ -366,7 +373,7 @@ pub(crate) fn handle_dom_event(
         DomEventData::ContextMenu(_) => {
             // TODO: Open context menu
         }
-        DomEventData::DoubleClick(_) => {
+        DomEventData::AuxClick(_) | DomEventData::DoubleClick(_) => {
             // Do nothing (no default action)
         }
         DomEventData::GotPointerCapture(_) | DomEventData::LostPointerCapture(_) => {
@@ -417,6 +424,16 @@ pub(crate) fn handle_dom_event(
         DomEventData::Resize(_) => {
             // Do nothing (no default action)
         }
+        DomEventData::AnimationStart(_)
+        | DomEventData::AnimationIteration(_)
+        | DomEventData::AnimationEnd(_)
+        | DomEventData::AnimationCancel(_)
+        | DomEventData::TransitionRun(_)
+        | DomEventData::TransitionStart(_)
+        | DomEventData::TransitionEnd(_)
+        | DomEventData::TransitionCancel(_) => {
+            // Do nothing (no default action)
+        }
         DomEventData::Wheel(event) => {
             handle_wheel(doc, target_node_id, event.clone(), timestamp);
         }
@@ -434,16 +451,6 @@ pub(crate) fn handle_dom_event(
         }
         DomEventData::Submit(data) => {
             doc.submit_form(target_node_id, data.submitter.unwrap_or(target_node_id));
-        }
-        DomEventData::AnimationStart(_)
-        | DomEventData::AnimationEnd(_)
-        | DomEventData::AnimationIteration(_)
-        | DomEventData::AnimationCancel(_)
-        | DomEventData::TransitionRun(_)
-        | DomEventData::TransitionStart(_)
-        | DomEventData::TransitionEnd(_)
-        | DomEventData::TransitionCancel(_) => {
-            // Animation/transition events have no default action in blitz-dom
         }
         DomEventData::DragEnter(_) => {
             // Do nothing (no default action)

@@ -8,6 +8,7 @@ use crate::net::{
     ImageHandler, Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler,
     StylesheetLoader,
 };
+use crate::node::scrollbar::ScrollbarFade;
 use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
 use crate::scrolling::{ScrollAnimationState, ScrollTarget};
 use crate::selection::TextSelection;
@@ -29,7 +30,7 @@ use blitz_traits::events::{
     MouseEventButtons, PointerCoords, UiEvent,
 };
 use blitz_traits::navigation::{DummyNavigationProvider, NavigationProvider};
-use blitz_traits::net::{AbortSignal, DummyNetProvider, NetProvider, Request};
+use blitz_traits::net::{AbortSignal, DummyNetProvider, NetProvider, Request, http};
 use blitz_traits::node_id::NodeId;
 use blitz_traits::shell::{DummyShellProvider, ShellProvider, Viewport};
 use blitz_traits::time::Timestamp;
@@ -51,6 +52,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::{Context as TaskContext, Waker};
+use std::time::Duration;
 use style::Atom;
 use style::animation::{AnimationSetKey, AnimationState, DocumentAnimationSet};
 use style::attr::{AttrIdentifier, AttrValue};
@@ -78,7 +80,6 @@ use style_dom::ElementState;
 use stylo_taffy::CopyStyleGetters;
 use thin_vec::ThinVec;
 use url::Url;
-use web_time::Instant;
 
 #[cfg(feature = "parallel-construct")]
 use thread_local::ThreadLocal;
@@ -146,13 +147,6 @@ pub trait Document: Any + 'static {
         let mut doc = self.inner_mut();
         let mut driver = EventDriver::new(&mut *doc, NoopEventHandler);
         driver.handle_ui_event(event);
-    }
-
-    /// Flush and dispatch any queued animation or transition events
-    fn flush_animation_events(&mut self) {
-        let mut doc = self.inner_mut();
-        let mut driver = EventDriver::new(&mut *doc, NoopEventHandler);
-        driver.flush_animation_events();
     }
 
     /// Poll any pending async operations, and flush changes to the underlying [`BaseDocument`]
@@ -281,12 +275,6 @@ pub enum DocumentEvent {
     },
 }
 
-#[derive(Debug, Clone)]
-pub struct QueuedAnimationEvent {
-    pub node_id: NodeId,
-    pub event: blitz_traits::events::DomEventData,
-}
-
 pub type EventCaptureHook = Rc<dyn Fn(&BaseDocument, &DomEvent, &[NodeId])>;
 
 #[derive(Clone, Copy, Debug)]
@@ -398,8 +386,8 @@ pub struct BaseDocument {
     pub(crate) keyboard_active_node_id: Option<NodeId>,
     /// The node which recieved a mousedown event (if any)
     pub(crate) mousedown_node_id: Option<NodeId>,
-    /// The last time a mousedown was made (for double-click detection)
-    pub(crate) last_mousedown_time: Option<Instant>,
+    /// The timestamp of the last mousedown event (for double-click detection)
+    pub(crate) last_mousedown_time: Option<Timestamp>,
     /// The position where mousedown occurred (for selection drags and double-click detection)
     pub(crate) mousedown_position: taffy::Point<f32>,
     /// How many clicks have been made in quick succession
@@ -410,9 +398,9 @@ pub struct BaseDocument {
     pub(crate) last_mouse_move: Option<BlitzPointerEvent>,
     /// The scrollbar thumb currently under the pointer, if any
     pub(crate) hovered_scrollbar: Option<crate::node::ScrollbarRef>,
-    /// When each scroll container's overlay scrollbars were last shown
-    /// (scrolled, or the pointer left the thumb); drives their fade-out
-    pub(crate) scrollbar_activity: HashMap<NodeId, Instant>,
+    /// The fade-out state of each scroll container whose overlay scrollbars are
+    /// showing (it was scrolled, or the pointer left the thumb)
+    pub(crate) scrollbar_activity: HashMap<NodeId, ScrollbarFade>,
     /// Whether and what kind of scroll animation is currently in progress
     pub(crate) scroll_animation: ScrollAnimationState,
     /// Scrollers which have moved and are awaiting a `scrollend` event. Includes scrolls
@@ -432,12 +420,6 @@ pub struct BaseDocument {
     // TODO: collapse animating state into a bitflags
     /// Whether there are active CSS animations/transitions (so we should re-render every frame)
     pub(crate) has_active_animations: bool,
-    /// Nodes with CSS animations that still need an animation tick.
-    pub(crate) active_animation_nodes: HashSet<NodeId>,
-    /// Nodes with CSS transitions that still need an animation tick.
-    pub(crate) active_transition_nodes: HashSet<NodeId>,
-    pub(crate) last_animation_time: f64,
-    pub(crate) resolve_generation: u64,
     /// Whether there is a `<canvas>` element in the DOM (so we should re-render every frame)
     pub(crate) has_canvas: bool,
     /// Whether there are subdocuments that are animating (so we should re-render every frame)
@@ -485,11 +467,6 @@ pub struct BaseDocument {
     /// dedicated storage on the node because their style changed (populated by
     /// the style traversal and by pseudo-element box construction).
     pub(crate) pending_style_image_nodes: Vec<NodeId>,
-
-    /// Pending CSS animation and transition events queued during style resolution
-    #[allow(dead_code)]
-    pub pending_animation_events: Vec<QueuedAnimationEvent>,
-    pub(crate) completed_zero_duration_animations: HashSet<(NodeId, String)>,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -652,10 +629,6 @@ impl BaseDocument {
             keyboard_active_node_id: None,
             mousedown_node_id: None,
             has_active_animations: false,
-            active_animation_nodes: HashSet::new(),
-            active_transition_nodes: HashSet::new(),
-            last_animation_time: 0.0,
-            resolve_generation: 0,
             subdoc_is_animating: false,
             has_canvas: false,
             sub_document_nodes: HashSet::new(),
@@ -671,8 +644,6 @@ impl BaseDocument {
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
-            pending_animation_events: Vec::new(),
-            completed_zero_duration_animations: HashSet::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
             net_provider,
@@ -820,6 +791,33 @@ impl BaseDocument {
         )
     }
 
+    /// Read-only access to the document's Stylo [`Stylist`].
+    ///
+    /// This does not flush pending changes. Call [`Self::resolve_frame`] before
+    /// reading cascade data that needs to reflect stylesheet changes.
+    ///
+    /// ```
+    /// use blitz_dom::{BaseDocument, DocumentConfig};
+    /// use style::stylesheets::{CssRule, Origin, StylesheetInDocument};
+    ///
+    /// let doc = BaseDocument::new(DocumentConfig::default());
+    /// let sheet = doc.make_stylesheet(
+    ///     "@font-face { font-family: Example; src: local(Example); }
+    ///      @media not all { @font-face { font-family: Hidden; src: local(Hidden); } }",
+    ///     Origin::Author,
+    /// );
+    /// let stylist = doc.stylist();
+    /// let custom_media = stylist.cascade_data().borrow_for_origin(Origin::Author).custom_media_map();
+    /// let guard = doc.guard().read();
+    /// let font_faces = sheet.contents(&guard)
+    ///     .effective_rules(stylist.device(), custom_media, &guard)
+    ///     .filter(|rule| matches!(rule, CssRule::FontFace(_)));
+    /// assert_eq!(font_faces.count(), 1);
+    /// ```
+    pub fn stylist(&self) -> &Stylist {
+        &self.stylist
+    }
+
     pub fn tree(&self) -> &NodeTree {
         &self.nodes
     }
@@ -851,9 +849,14 @@ impl BaseDocument {
         tracing::info!("Fetching image {url}");
         self.pending_images
             .insert(url.as_str().to_string(), vec![waiting]);
+        let mut request = self.build_request(url);
+        request.headers.insert(
+            http::header::ACCEPT,
+            http::HeaderValue::from_static("image/*, */*;q=0.8"),
+        );
         self.net_provider.fetch(
             self.id(),
-            self.build_request(url),
+            request,
             ResourceHandler::boxed(
                 self.tx.clone(),
                 self.id(),
@@ -959,24 +962,6 @@ impl BaseDocument {
     /// Whether there are queued events waiting to be dispatched
     pub fn has_pending_events(&self) -> bool {
         !self.pending_events.is_empty()
-    }
-
-    /// Flush and dispatch any pending animation and transition events using lock-free `std::mem::take`.
-    pub fn flush_animation_events<F: FnMut(DomEvent)>(&mut self, mut dispatch: F) {
-        let events = std::mem::take(&mut self.pending_animation_events);
-        let timestamp = self.frame_time();
-        for queued in events {
-            if self.get_node(queued.node_id).is_none() {
-                continue;
-            }
-            let dom_event = DomEvent::new(
-                queued.node_id,
-                queued.event,
-                EventDispatchSource::UserAgent,
-                timestamp,
-            );
-            dispatch(dom_event);
-        }
     }
 
     /// Observe `node_id` for layout size changes. Observations are reference-counted per node:
@@ -2515,54 +2500,11 @@ impl BaseDocument {
         true
     }
 
-    /// Returns `Some(true)` when this node or one of its ancestors has a resolved
-    /// `display: none` style, `Some(false)` when the full ancestor chain is
-    /// resolved and displayed, and `None` when required styles are unavailable.
-    pub fn node_or_ancestor_has_display_none(&self, node_id: NodeId) -> Option<bool> {
-        let mut node = self.get_node(node_id)?;
-        if !node.flags.is_in_document() {
-            return None;
-        }
-
-        let mut fully_resolved = true;
-        loop {
-            if node
-                .primary_styles()
-                .is_some_and(|styles| styles.clone_display().is_none())
-            {
-                return Some(true);
-            }
-            if node.primary_styles().is_none() {
-                fully_resolved = false;
-            }
-            let Some(parent_id) = node.parent else {
-                return fully_resolved.then_some(false);
-            };
-            let parent = self.get_node(parent_id)?;
-            node = parent;
-            if !node.is_element() {
-                return fully_resolved.then_some(false);
-            }
-        }
-    }
-
-    /// Returns whether the node currently has an active CSS keyframe animation.
-    pub fn node_has_active_animations(&self, node_id: NodeId) -> bool {
-        self.active_animation_nodes.contains(&node_id)
-    }
-
-    /// Returns whether the node currently has an active CSS transition.
-    pub fn node_has_active_transitions(&self, node_id: NodeId) -> bool {
-        self.active_transition_nodes.contains(&node_id)
-    }
-
     /// Returns whether the node currently has a running or pending CSS animation
     /// or transition targeting a transform property (`transform`, `translate`,
     /// `scale`, or `rotate`).
     pub fn node_has_animating_transform(&self, node_id: NodeId) -> bool {
-        if !self.active_animation_nodes.contains(&node_id)
-            && !self.active_transition_nodes.contains(&node_id)
-        {
+        if !self.has_active_animations(node_id) {
             return false;
         }
 
@@ -3044,10 +2986,10 @@ impl BaseDocument {
         }
     }
 
-    /// The current opacity of `node_id`'s overlay scrollbars. They show at
-    /// full opacity on scroll and fade out after a delay (Chromium's overlay
-    /// timings); the pointer resting on a thumb, or dragging it, holds them
-    /// visible.
+    /// The opacity of `node_id`'s overlay scrollbars as of the last resolve.
+    /// They show at full opacity on scroll and fade
+    /// out after a delay (Chromium's overlay timings); the pointer resting on
+    /// a thumb, or dragging it, holds them visible.
     pub fn scrollbar_opacity(&self, node_id: NodeId) -> f32 {
         let interacting = |scrollbar: &crate::node::ScrollbarRef| scrollbar.node_id == node_id;
         if self.hovered_scrollbar.as_ref().is_some_and(interacting)
@@ -3058,26 +3000,24 @@ impl BaseDocument {
         {
             return 1.0;
         }
-        self.scrollbar_activity.get(&node_id).map_or(0.0, |last| {
-            crate::node::scrollbar::opacity_at(last.elapsed())
-        })
+        self.scrollbar_activity
+            .get(&node_id)
+            .map_or(0.0, ScrollbarFade::opacity)
     }
 
     /// Show `node_id`'s overlay scrollbars at full opacity and restart their
-    /// fade-out delay.
+    /// fade-out delay from the next resolved frame.
     pub(crate) fn show_scrollbars(&mut self, node_id: NodeId) {
         if cfg!(feature = "scrollbars") {
-            self.scrollbar_activity.insert(node_id, Instant::now());
+            self.scrollbar_activity
+                .insert(node_id, ScrollbarFade::shown());
         }
     }
 
     /// Whether any overlay scrollbars are awaiting or animating their
     /// fade-out (so frames must keep rendering until they finish).
     fn scrollbars_animating(&self) -> bool {
-        use crate::node::scrollbar::{FADE_DELAY, FADE_DURATION};
-        self.scrollbar_activity
-            .values()
-            .any(|last| last.elapsed() < FADE_DELAY + FADE_DURATION)
+        !self.scrollbar_activity.is_empty()
     }
 
     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
@@ -3459,7 +3399,12 @@ impl BaseDocument {
 
     /// The current time of the document's animation timeline, in seconds
     pub(crate) fn animation_time(&self) -> f64 {
-        (self.frame_time - self.time_origin).as_secs_f64()
+        self.frame_elapsed().as_secs_f64()
+    }
+
+    /// Frame time relative to the document origin, so animation state survives a clock rebase.
+    pub(crate) fn frame_elapsed(&self) -> Duration {
+        self.frame_time - self.time_origin
     }
 
     pub fn is_animating(&self) -> bool {
@@ -3481,12 +3426,31 @@ impl BaseDocument {
             | self.scrollbars_animating()
     }
 
-    pub fn last_animation_time(&self) -> f64 {
-        self.last_animation_time
-    }
-
-    pub fn resolve_generation(&self) -> u64 {
-        self.resolve_generation
+    /// Whether `node_id` currently has any running or pending CSS animations or
+    /// transitions (excluding pseudo-elements).
+    ///
+    /// Reflects the state as of the last style resolve (call
+    /// [`resolve_at_frame_time`](Self::resolve_at_frame_time) first if DOM or
+    /// style mutations have not yet been resolved). Returns `false` for
+    /// finished, canceled, or paused animations, and for nodes that are not in
+    /// the document.
+    pub fn has_active_animations(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        if !node.flags.is_in_document()
+            || !node
+                .element_data()
+                .is_some_and(|data| data.may_have_animations.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        let key = AnimationSetKey::new_for_non_pseudo(node.opaque());
+        self.animations
+            .sets
+            .read()
+            .get(&key)
+            .is_some_and(|set| set.needs_animation_ticks())
     }
 
     /// Record pending [`DeviceChanges`] and request a redraw so that they are
@@ -5294,39 +5258,10 @@ mod animation_tests {
     use crate::{Attribute, qual_name};
     use blitz_traits::SmolStr;
     use blitz_traits::events::{
-        BlitzAnimationEvent, BlitzPointerEvent, BlitzPointerId, BlitzTransitionEvent, DomEventData,
-        EventState, PointerCoords,
+        BlitzAnimationEvent, BlitzPointerEvent, BlitzPointerId, DomEventData, EventState,
+        PointerCoords,
     };
     use blitz_traits::shell::ColorScheme;
-
-    #[test]
-    fn test_flush_animation_events_lock_free_drain() {
-        let mut doc = BaseDocument::new(DocumentConfig::default());
-        let target = doc.root_node().id;
-        let anim_data = BlitzAnimationEvent {
-            animation_name: "fade-in".to_string(),
-            elapsed_time: 1.0,
-            pseudo_element: SmolStr::default(),
-        };
-        doc.pending_animation_events.push(QueuedAnimationEvent {
-            node_id: target,
-            event: DomEventData::AnimationStart(anim_data),
-        });
-
-        assert_eq!(doc.pending_animation_events.len(), 1);
-
-        let mut received = Vec::new();
-        doc.flush_animation_events(|evt| {
-            received.push(evt);
-        });
-
-        assert_eq!(doc.pending_animation_events.len(), 0);
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0].target, target);
-        assert!(received[0].bubbles);
-        assert!(!received[0].cancelable);
-        assert_eq!(received[0].data.name(), "animationstart");
-    }
 
     #[derive(Default, Clone)]
     struct EventCollector {
@@ -5342,372 +5277,6 @@ mod animation_tests {
             _event_state: &mut EventState,
         ) {
             self.events.borrow_mut().push(event.clone());
-        }
-    }
-
-    #[test]
-    fn test_event_driver_animation_dispatch() {
-        let mut doc = BaseDocument::new(DocumentConfig::default());
-        let target = doc.root_node().id;
-        doc.pending_animation_events.push(QueuedAnimationEvent {
-            node_id: target,
-            event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                animation_name: "slide".to_string(),
-                elapsed_time: 0.0,
-                pseudo_element: SmolStr::default(),
-            }),
-        });
-        doc.pending_animation_events.push(QueuedAnimationEvent {
-            node_id: target,
-            event: DomEventData::TransitionEnd(BlitzTransitionEvent {
-                property_name: "opacity".to_string(),
-                elapsed_time: 0.3,
-                pseudo_element: SmolStr::default(),
-            }),
-        });
-
-        let collector = EventCollector::default();
-        let mut driver = EventDriver::new(&mut doc, collector.clone());
-        driver.flush_animation_events();
-
-        let events = collector.events.borrow();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].data.name(), "animationstart");
-        assert_eq!(events[1].data.name(), "transitionend");
-        assert_eq!(events[0].target, target);
-        assert_eq!(events[1].target, target);
-        assert!(events[0].bubbles);
-        assert!(!events[0].cancelable);
-        assert!(events[1].bubbles);
-        assert!(!events[1].cancelable);
-    }
-
-    #[test]
-    fn test_missing_node_panic_guard() {
-        let mut doc = BaseDocument::new(DocumentConfig::default());
-        let non_existent_node_id = NodeId::from_u64(99999);
-        doc.pending_animation_events.push(QueuedAnimationEvent {
-            node_id: non_existent_node_id,
-            event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                animation_name: "ghost".to_string(),
-                elapsed_time: 0.0,
-                pseudo_element: SmolStr::default(),
-            }),
-        });
-
-        // Test BaseDocument::flush_animation_events
-        let mut received = Vec::new();
-        doc.flush_animation_events(|evt| received.push(evt));
-        assert!(received.is_empty());
-        assert!(doc.pending_animation_events.is_empty());
-
-        // Test EventDriver::flush_animation_events
-        doc.pending_animation_events.push(QueuedAnimationEvent {
-            node_id: non_existent_node_id,
-            event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                animation_name: "ghost".to_string(),
-                elapsed_time: 0.0,
-                pseudo_element: SmolStr::default(),
-            }),
-        });
-        let collector = EventCollector::default();
-        let mut driver = EventDriver::new(&mut doc, collector.clone());
-        driver.flush_animation_events();
-        assert!(collector.events.borrow().is_empty());
-    }
-
-    #[test]
-    fn test_trait_flush_animation_events_drains_buffer() {
-        let mut doc = BaseDocument::new(DocumentConfig::default());
-        let target = doc.root_node().id;
-        doc.pending_animation_events.push(QueuedAnimationEvent {
-            node_id: target,
-            event: DomEventData::AnimationStart(BlitzAnimationEvent {
-                animation_name: "test-anim".to_string(),
-                elapsed_time: 0.0,
-                pseudo_element: SmolStr::default(),
-            }),
-        });
-        assert_eq!(doc.pending_animation_events.len(), 1);
-
-        Document::flush_animation_events(&mut doc);
-
-        assert_eq!(doc.pending_animation_events.len(), 0);
-    }
-
-    #[test]
-    fn test_real_css_transition_lifecycle() {
-        let mut doc = BaseDocument::new(DocumentConfig {
-            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
-            ..Default::default()
-        });
-        let root_id = doc.root_node().id;
-        let style = |value: &str| Attribute {
-            name: qual_name!("style"),
-            value: value.to_string(),
-        };
-        let div_id = {
-            let mut mutator = doc.mutate();
-            let div = mutator.create_element(
-                qual_name!("div"),
-                vec![style("transition: opacity 0.2s linear; opacity: 1;")],
-            );
-            mutator.append_children(root_id, &[div]);
-            div
-        };
-        // Initial resolve
-        doc.resolve_at_frame_time();
-        let mut events = Vec::new();
-        doc.flush_animation_events(|e| events.push(e));
-        assert!(events.is_empty());
-
-        // Change opacity to trigger transition
-        {
-            let mut mutator = doc.mutate();
-            mutator.set_style_property(div_id, "opacity", "0");
-        }
-        doc.resolve_at_frame_time();
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].data.name(), "transitionrun");
-        assert_eq!(events[1].data.name(), "transitionstart");
-
-        // Advance to 0.2s: transition finishes
-        events.clear();
-        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_secs_f64(0.2)));
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data.name(), "transitionend");
-        if let DomEventData::TransitionEnd(ref end) = events[0].data {
-            assert_eq!(end.property_name, "opacity");
-            assert_eq!(end.elapsed_time, 0.2);
-        } else {
-            panic!("Expected TransitionEnd");
-        }
-    }
-
-    #[test]
-    fn test_real_css_transition_negative_delay() {
-        let mut doc = BaseDocument::new(DocumentConfig {
-            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
-            ..Default::default()
-        });
-        let root_id = doc.root_node().id;
-        let style = |value: &str| Attribute {
-            name: qual_name!("style"),
-            value: value.to_string(),
-        };
-        let div_id = {
-            let mut mutator = doc.mutate();
-            let div = mutator.create_element(
-                qual_name!("div"),
-                vec![style("transition: opacity 0.2s linear -0.05s; opacity: 1;")],
-            );
-            mutator.append_children(root_id, &[div]);
-            div
-        };
-        doc.resolve_at_frame_time();
-
-        {
-            let mut mutator = doc.mutate();
-            mutator.set_style_property(div_id, "opacity", "0");
-        }
-        doc.resolve_at_frame_time();
-        let mut events = Vec::new();
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].data.name(), "transitionrun");
-        assert_eq!(events[1].data.name(), "transitionstart");
-        if let DomEventData::TransitionStart(ref start) = events[1].data {
-            assert!((start.elapsed_time - 0.05).abs() < 1e-4);
-        } else {
-            panic!("Expected TransitionStart");
-        }
-    }
-
-    #[test]
-    fn test_real_css_transition_cancellation_on_detach() {
-        let mut doc = BaseDocument::new(DocumentConfig {
-            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
-            ..Default::default()
-        });
-        let root_id = doc.root_node().id;
-        let style = |value: &str| Attribute {
-            name: qual_name!("style"),
-            value: value.to_string(),
-        };
-        let div_id = {
-            let mut mutator = doc.mutate();
-            let div = mutator.create_element(
-                qual_name!("div"),
-                vec![style("transition: opacity 1.0s linear; opacity: 1;")],
-            );
-            mutator.append_children(root_id, &[div]);
-            div
-        };
-        doc.resolve_at_frame_time();
-
-        {
-            let mut mutator = doc.mutate();
-            mutator.set_style_property(div_id, "opacity", "0");
-        }
-        doc.resolve_at_frame_time();
-        let mut events = Vec::new();
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 2); // run and start
-
-        // Detach div from tree
-        {
-            let mut mutator = doc.mutate();
-            mutator.remove_node(div_id);
-        }
-        events.clear();
-        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_secs_f64(0.5)));
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data.name(), "transitioncancel");
-        if let DomEventData::TransitionCancel(ref cancel) = events[0].data {
-            assert_eq!(cancel.property_name, "opacity");
-            assert!((cancel.elapsed_time - 0.5).abs() < 1e-4);
-        } else {
-            panic!("Expected TransitionCancel");
-        }
-    }
-
-    #[test]
-    fn test_real_css_animation_zero_duration_sequencing() {
-        let mut doc = BaseDocument::new(DocumentConfig {
-            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
-            ..Default::default()
-        });
-        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
-            "@keyframes instant-fade { from { opacity: 0; } to { opacity: 1; } }",
-        ));
-        let root_id = doc.root_node().id;
-        let style = |value: &str| Attribute {
-            name: qual_name!("style"),
-            value: value.to_string(),
-        };
-        {
-            let mut mutator = doc.mutate();
-            let div = mutator.create_element(
-                qual_name!("div"),
-                vec![style("animation: instant-fade 0s;")],
-            );
-            mutator.append_children(root_id, &[div]);
-        }
-
-        doc.resolve_at_frame_time();
-        let mut events = Vec::new();
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].data.name(), "animationstart");
-        assert_eq!(events[1].data.name(), "animationend");
-        if let DomEventData::AnimationStart(ref start) = events[0].data {
-            assert_eq!(start.animation_name, "instant-fade");
-            assert_eq!(start.elapsed_time, 0.0);
-        }
-        if let DomEventData::AnimationEnd(ref end) = events[1].data {
-            assert_eq!(end.animation_name, "instant-fade");
-            assert_eq!(end.elapsed_time, 0.0);
-        }
-    }
-
-    #[test]
-    fn test_real_css_animation_multi_iteration_coalescing() {
-        let mut doc = BaseDocument::new(DocumentConfig {
-            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
-            ..Default::default()
-        });
-        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
-            "@keyframes pulse { from { opacity: 0; } to { opacity: 1; } }",
-        ));
-        let root_id = doc.root_node().id;
-        let style = |value: &str| Attribute {
-            name: qual_name!("style"),
-            value: value.to_string(),
-        };
-        {
-            let mut mutator = doc.mutate();
-            let div = mutator.create_element(
-                qual_name!("div"),
-                vec![style("animation: pulse 0.1s linear 2;")],
-            );
-            mutator.append_children(root_id, &[div]);
-        }
-
-        // Creation at t=0.0
-        doc.resolve_at_frame_time();
-        let mut events = Vec::new();
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data.name(), "animationstart");
-
-        // Advance to t=0.1 (iteration 1 completes, iteration 2 begins)
-        events.clear();
-        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_secs_f64(0.1)));
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data.name(), "animationiteration");
-        if let DomEventData::AnimationIteration(ref iter) = events[0].data {
-            assert!((iter.elapsed_time - 0.1).abs() < 1e-4);
-        }
-
-        // Advance to t=0.2 (iteration 2 completes and animation finishes)
-        // Per W3C spec, animationend fires and animationiteration MUST BE SUPPRESSED!
-        events.clear();
-        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_secs_f64(0.2)));
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data.name(), "animationend");
-        if let DomEventData::AnimationEnd(ref end) = events[0].data {
-            assert!((end.elapsed_time - 0.2).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn test_real_css_animation_cancellation_on_detach() {
-        let mut doc = BaseDocument::new(DocumentConfig {
-            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
-            ..Default::default()
-        });
-        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
-            "@keyframes inf-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }",
-        ));
-        let root_id = doc.root_node().id;
-        let style = |value: &str| Attribute {
-            name: qual_name!("style"),
-            value: value.to_string(),
-        };
-        let div_id = {
-            let mut mutator = doc.mutate();
-            let div = mutator.create_element(
-                qual_name!("div"),
-                vec![style("animation: inf-spin 1.0s linear infinite;")],
-            );
-            mutator.append_children(root_id, &[div]);
-            div
-        };
-
-        doc.resolve_at_frame_time();
-        let mut events = Vec::new();
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data.name(), "animationstart");
-
-        // Detach div
-        {
-            let mut mutator = doc.mutate();
-            mutator.remove_node(div_id);
-        }
-        events.clear();
-        doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_secs_f64(0.5)));
-        doc.flush_animation_events(|e| events.push(e));
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data.name(), "animationcancel");
-        if let DomEventData::AnimationCancel(ref cancel) = events[0].data {
-            assert_eq!(cancel.animation_name, "inf-spin");
-            assert!((cancel.elapsed_time - 0.5).abs() < 1e-4);
         }
     }
 
@@ -5901,13 +5470,13 @@ mod animation_tests {
 
         // Mid-animation at t=0.05s: only transform/translate targets report true.
         doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_secs_f64(0.05)));
-        assert!(doc.node_has_active_transitions(color_btn));
+        assert!(doc.has_active_animations(color_btn));
         assert!(!doc.node_has_animating_transform(color_btn));
-        assert!(doc.node_has_active_transitions(translate_btn));
+        assert!(doc.has_active_animations(translate_btn));
         assert!(doc.node_has_animating_transform(translate_btn));
-        assert!(doc.node_has_active_animations(kf_transform));
+        assert!(doc.has_active_animations(kf_transform));
         assert!(doc.node_has_animating_transform(kf_transform));
-        assert!(doc.node_has_active_animations(kf_opacity));
+        assert!(doc.has_active_animations(kf_opacity));
         assert!(!doc.node_has_animating_transform(kf_opacity));
 
         // After completion at t=0.2s (even with forwards fill / static translate: 0 1px): all false.

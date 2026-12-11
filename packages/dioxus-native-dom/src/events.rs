@@ -16,9 +16,8 @@ use dioxus_html::{
     HasTransitionData, HasWheelData, HtmlEventConverter, ImageData, KeyboardData, MediaData,
     MountedData, MountedError, MountedResult, MouseData, NativeDataTransfer, NativeFileData,
     PlatformEventData, PointerData, RenderedElementBacking, ResizeData, ResizeResult,
-    ScrollBehavior, ScrollData,
-    ScrollLogicalPosition, ScrollToOptions, SelectionData, ToggleData, TouchData, TouchPoint,
-    TransitionData, VisibleData, WheelData,
+    ScrollBehavior, ScrollData, ScrollLogicalPosition, ScrollToOptions, SelectionData, ToggleData,
+    TouchData, TouchPoint, TransitionData, VisibleData, WheelData,
     geometry::{
         ClientPoint, ElementPoint, PagePoint, PixelsRect, PixelsSize, PixelsVector2D, ScreenPoint,
         WheelDelta,
@@ -785,6 +784,48 @@ impl HasScrollData for NativeScrollData {
 
     fn client_height(&self) -> i32 {
         self.0.client_height
+    }
+}
+
+#[derive(Clone)]
+pub struct NativeAnimationData(pub(crate) BlitzAnimationEvent);
+
+impl HasAnimationData for NativeAnimationData {
+    fn as_any(&self) -> &dyn Any {
+        self as &dyn Any
+    }
+
+    fn animation_name(&self) -> String {
+        self.0.animation_name.clone()
+    }
+
+    fn pseudo_element(&self) -> String {
+        self.0.pseudo_element.clone()
+    }
+
+    fn elapsed_time(&self) -> f32 {
+        self.0.elapsed_time
+    }
+}
+
+#[derive(Clone)]
+pub struct NativeTransitionData(pub(crate) BlitzTransitionEvent);
+
+impl HasTransitionData for NativeTransitionData {
+    fn as_any(&self) -> &dyn Any {
+        self as &dyn Any
+    }
+
+    fn property_name(&self) -> String {
+        self.0.property_name.clone()
+    }
+
+    fn pseudo_element(&self) -> String {
+        self.0.pseudo_element.clone()
+    }
+
+    fn elapsed_time(&self) -> f32 {
+        self.0.elapsed_time
     }
 }
 

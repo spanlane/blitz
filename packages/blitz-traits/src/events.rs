@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use bitflags::bitflags;
-use keyboard_types::{Code, Key, Location, Modifiers};
+use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
 use smol_str::SmolStr;
 
 use crate::NodeId;
@@ -213,6 +213,7 @@ pub enum DomEventKind {
     Resize,
 
     Click,
+    AuxClick,
     ContextMenu,
     DoubleClick,
 
@@ -237,6 +238,18 @@ pub enum DomEventKind {
     DragOver,
     DragLeave,
     Drop,
+
+    AnimationStart,
+    AnimationIteration,
+    AnimationEnd,
+    AnimationCancel,
+
+    TransitionRun,
+    TransitionStart,
+    TransitionEnd,
+    TransitionCancel,
+
+    Submit,
 
     AppleStandardKeybinding,
 
@@ -289,6 +302,7 @@ impl FromStr for DomEventKind {
             "resize" => Ok(Self::Resize),
 
             "click" => Ok(Self::Click),
+            "auxclick" => Ok(Self::AuxClick),
             "contextmenu" => Ok(Self::ContextMenu),
             "dblclick" => Ok(Self::DoubleClick),
 
@@ -319,6 +333,18 @@ impl FromStr for DomEventKind {
             "dragover" => Ok(Self::DragOver),
             "dragleave" => Ok(Self::DragLeave),
             "drop" => Ok(Self::Drop),
+
+            "animationstart" => Ok(Self::AnimationStart),
+            "animationiteration" => Ok(Self::AnimationIteration),
+            "animationend" => Ok(Self::AnimationEnd),
+            "animationcancel" => Ok(Self::AnimationCancel),
+
+            "transitionrun" => Ok(Self::TransitionRun),
+            "transitionstart" => Ok(Self::TransitionStart),
+            "transitionend" => Ok(Self::TransitionEnd),
+            "transitioncancel" => Ok(Self::TransitionCancel),
+
+            "submit" => Ok(Self::Submit),
             _ => Err(()),
         }
     }
@@ -359,6 +385,8 @@ pub enum DomEventData {
     Resize(BlitzResizeEvent),
 
     Click(BlitzPointerEvent),
+    /// A click with a button other than the main one
+    AuxClick(BlitzPointerEvent),
     ContextMenu(BlitzPointerEvent),
     DoubleClick(BlitzPointerEvent),
 
@@ -383,6 +411,18 @@ pub enum DomEventData {
     DragOver(BlitzDragEvent),
     DragLeave(BlitzDragEvent),
     Drop(BlitzDragEvent),
+
+    AnimationStart(BlitzAnimationEvent),
+    AnimationIteration(BlitzAnimationEvent),
+    AnimationEnd(BlitzAnimationEvent),
+    AnimationCancel(BlitzAnimationEvent),
+
+    TransitionRun(BlitzTransitionEvent),
+    TransitionStart(BlitzTransitionEvent),
+    TransitionEnd(BlitzTransitionEvent),
+    TransitionCancel(BlitzTransitionEvent),
+
+    Submit(BlitzSubmitEvent),
 
     AppleStandardKeybinding(SmolStr),
 
@@ -439,6 +479,7 @@ impl DomEventData {
             Self::Resize { .. } => "resize",
 
             Self::Click { .. } => "click",
+            Self::AuxClick { .. } => "auxclick",
             Self::ContextMenu { .. } => "contextmenu",
             Self::DoubleClick { .. } => "dblclick",
 
@@ -463,6 +504,18 @@ impl DomEventData {
             Self::DragOver { .. } => "dragover",
             Self::DragLeave { .. } => "dragleave",
             Self::Drop { .. } => "drop",
+
+            Self::AnimationStart { .. } => "animationstart",
+            Self::AnimationIteration { .. } => "animationiteration",
+            Self::AnimationEnd { .. } => "animationend",
+            Self::AnimationCancel { .. } => "animationcancel",
+
+            Self::TransitionRun { .. } => "transitionrun",
+            Self::TransitionStart { .. } => "transitionstart",
+            Self::TransitionEnd { .. } => "transitionend",
+            Self::TransitionCancel { .. } => "transitioncancel",
+
+            Self::Submit { .. } => "submit",
 
             Self::AppleStandardKeybinding { .. } => "applekeybinding",
 
@@ -510,6 +563,7 @@ impl DomEventData {
             Self::Resize { .. } => DomEventKind::Resize,
 
             Self::Click { .. } => DomEventKind::Click,
+            Self::AuxClick { .. } => DomEventKind::AuxClick,
             Self::ContextMenu { .. } => DomEventKind::ContextMenu,
             Self::DoubleClick { .. } => DomEventKind::DoubleClick,
 
@@ -534,6 +588,18 @@ impl DomEventData {
             Self::DragOver { .. } => DomEventKind::DragOver,
             Self::DragLeave { .. } => DomEventKind::DragLeave,
             Self::Drop { .. } => DomEventKind::Drop,
+
+            Self::AnimationStart { .. } => DomEventKind::AnimationStart,
+            Self::AnimationIteration { .. } => DomEventKind::AnimationIteration,
+            Self::AnimationEnd { .. } => DomEventKind::AnimationEnd,
+            Self::AnimationCancel { .. } => DomEventKind::AnimationCancel,
+
+            Self::TransitionRun { .. } => DomEventKind::TransitionRun,
+            Self::TransitionStart { .. } => DomEventKind::TransitionStart,
+            Self::TransitionEnd { .. } => DomEventKind::TransitionEnd,
+            Self::TransitionCancel { .. } => DomEventKind::TransitionCancel,
+
+            Self::Submit { .. } => DomEventKind::Submit,
 
             Self::AppleStandardKeybinding { .. } => DomEventKind::AppleStandardKeybinding,
 
@@ -581,6 +647,7 @@ impl DomEventData {
             Self::Resize { .. } => false,
 
             Self::Click { .. } => true,
+            Self::AuxClick { .. } => true,
             Self::ContextMenu { .. } => true,
             Self::DoubleClick { .. } => true,
 
@@ -605,6 +672,18 @@ impl DomEventData {
             Self::DragOver { .. } => true,
             Self::DragLeave { .. } => false,
             Self::Drop { .. } => true,
+
+            Self::AnimationStart { .. } => false,
+            Self::AnimationIteration { .. } => false,
+            Self::AnimationEnd { .. } => false,
+            Self::AnimationCancel { .. } => false,
+
+            Self::TransitionRun { .. } => false,
+            Self::TransitionStart { .. } => false,
+            Self::TransitionEnd { .. } => false,
+            Self::TransitionCancel { .. } => false,
+
+            Self::Submit { .. } => true,
 
             Self::AppleStandardKeybinding { .. } => true,
 
@@ -651,6 +730,7 @@ impl DomEventData {
             Self::Resize { .. } => false,
 
             Self::Click { .. } => true,
+            Self::AuxClick { .. } => true,
             Self::ContextMenu { .. } => true,
             Self::DoubleClick { .. } => true,
 
@@ -675,6 +755,18 @@ impl DomEventData {
             Self::DragOver { .. } => true,
             Self::DragLeave { .. } => true,
             Self::Drop { .. } => true,
+
+            Self::AnimationStart { .. } => true,
+            Self::AnimationIteration { .. } => true,
+            Self::AnimationEnd { .. } => true,
+            Self::AnimationCancel { .. } => true,
+
+            Self::TransitionRun { .. } => true,
+            Self::TransitionStart { .. } => true,
+            Self::TransitionEnd { .. } => true,
+            Self::TransitionCancel { .. } => true,
+
+            Self::Submit { .. } => true,
 
             Self::AppleStandardKeybinding { .. } => false,
 
@@ -1049,6 +1141,31 @@ impl BlitzWheelEvent {
     }
 }
 
+/// Data for the events of a CSS animation (`animationstart`, `animationend`, etc)
+#[derive(Clone, Debug)]
+pub struct BlitzAnimationEvent {
+    /// The `animation-name` of the animation
+    pub animation_name: String,
+    /// How long the animation had been running when the event fired, in seconds,
+    /// excluding time spent paused
+    pub elapsed_time: f32,
+    /// The pseudo-element the animation runs on (e.g. `::before`), or an empty string
+    /// if it runs on the element itself
+    pub pseudo_element: String,
+}
+
+/// Data for the events of a CSS transition (`transitionrun`, `transitionend`, etc)
+#[derive(Clone, Debug)]
+pub struct BlitzTransitionEvent {
+    /// The name of the CSS property which is transitioning
+    pub property_name: String,
+    /// How long the transition had been running when the event fired, in seconds
+    pub elapsed_time: f32,
+    /// The pseudo-element the transition runs on (e.g. `::before`), or an empty string
+    /// if it runs on the element itself
+    pub pseudo_element: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct BlitzScrollEvent {
     pub scroll_top: f64,
@@ -1172,6 +1289,83 @@ pub struct BlitzKeyEvent {
     pub text: Option<SmolStr>,
 }
 
+impl BlitzKeyEvent {
+    /// Whether a `keydown` with this data is followed by a `keypress` event: the key is
+    /// Enter, or it produces a character and is not part of a shortcut or a composition
+    pub fn generates_keypress(&self) -> bool {
+        if !self.state.is_pressed() || self.is_composing {
+            return false;
+        }
+        match &self.key {
+            Key::Named(NamedKey::Enter) => true,
+            Key::Character(_) => !self
+                .modifiers
+                .intersects(Modifiers::CONTROL | Modifiers::META),
+            _ => false,
+        }
+    }
+
+    /// The legacy `charCode` of a `keypress` event with this data
+    pub fn char_code(&self) -> u32 {
+        match &self.key {
+            Key::Named(NamedKey::Enter) => 13,
+            Key::Character(c) => match c.chars().next() {
+                Some('\n') => 13,
+                Some(c) => c as u32,
+                None => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// The legacy `keyCode` of a `keydown` or `keyup` event with this data, or 0 for a
+    /// key that has none
+    pub fn key_code(&self) -> u32 {
+        match &self.key {
+            Key::Character(c) => match c.chars().next() {
+                Some(c) if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u32,
+                Some(' ') => 32,
+                Some('\n') => 13,
+                _ => 0,
+            },
+            Key::Named(key) => match key {
+                NamedKey::Backspace => 8,
+                NamedKey::Tab => 9,
+                NamedKey::Enter => 13,
+                NamedKey::Shift => 16,
+                NamedKey::Control => 17,
+                NamedKey::Alt => 18,
+                NamedKey::CapsLock => 20,
+                NamedKey::Escape => 27,
+                NamedKey::PageUp => 33,
+                NamedKey::PageDown => 34,
+                NamedKey::End => 35,
+                NamedKey::Home => 36,
+                NamedKey::ArrowLeft => 37,
+                NamedKey::ArrowUp => 38,
+                NamedKey::ArrowRight => 39,
+                NamedKey::ArrowDown => 40,
+                NamedKey::Insert => 45,
+                NamedKey::Delete => 46,
+                NamedKey::Meta => 91,
+                NamedKey::F1 => 112,
+                NamedKey::F2 => 113,
+                NamedKey::F3 => 114,
+                NamedKey::F4 => 115,
+                NamedKey::F5 => 116,
+                NamedKey::F6 => 117,
+                NamedKey::F7 => 118,
+                NamedKey::F8 => 119,
+                NamedKey::F9 => 120,
+                NamedKey::F10 => 121,
+                NamedKey::F11 => 122,
+                NamedKey::F12 => 123,
+                _ => 0,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BlitzInputEvent {
     pub value: String,
@@ -1180,7 +1374,6 @@ pub struct BlitzInputEvent {
 #[derive(Clone, Debug)]
 pub struct BlitzSubmitEvent {
     pub submitter: Option<NodeId>,
-    pub entries: FormData,
 }
 
 #[derive(Clone, Debug)]

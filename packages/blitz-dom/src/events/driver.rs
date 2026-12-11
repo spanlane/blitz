@@ -456,12 +456,19 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 self.dispatch_input_event(target, DomEventData::Ime(data), timestamp)
             }
             UiEventData::Paste(text) => {
-                super::ime::handle_ime_event(
-                    &mut self.doc.inner_mut(),
-                    blitz_traits::events::BlitzImeEvent::Commit(text),
-                    timestamp,
-                );
-                self.flush_pending_events();
+                let mut doc = self.doc.inner_mut();
+                // The text input being pasted into may be focused in a focused sub-document
+                if let Some(sub_doc) = doc.subdoc_mut(target) {
+                    sub_doc.handle_ui_event(UiEvent::new(UiEventData::Paste(text), timestamp));
+                } else {
+                    super::ime::handle_ime_event(
+                        &mut doc,
+                        blitz_traits::events::BlitzImeEvent::Commit(text),
+                        timestamp,
+                    );
+                    drop(doc);
+                    self.flush_pending_events();
+                }
             }
             UiEventData::AppleStandardKeybinding(data) => {
                 let mut dom_event = DomEvent::new(
@@ -514,28 +521,6 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         let doc = self.doc.inner();
         if !is_leave && doc.hover_state() != prev_hover {
             doc.update_cursor();
-        }
-    }
-
-    /// Flush and dispatch all pending animation and transition events queued on the document.
-    pub fn flush_animation_events(&mut self) {
-        self.flush_pending_events();
-        let (events, timestamp) = {
-            let mut doc = self.doc.inner_mut();
-            let timestamp = doc.frame_time();
-            (std::mem::take(&mut doc.pending_animation_events), timestamp)
-        };
-        for queued in events {
-            if self.doc.inner().get_node(queued.node_id).is_none() {
-                continue;
-            }
-            let dom_event = DomEvent::new(
-                queued.node_id,
-                queued.event,
-                EventDispatchSource::UserAgent,
-                timestamp,
-            );
-            self.handle_dom_event(dom_event);
         }
     }
 
@@ -721,6 +706,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             | DomEventData::TouchMove(data)
             | DomEventData::TouchCancel(data)
             | DomEventData::Click(data)
+            | DomEventData::AuxClick(data)
             | DomEventData::ContextMenu(data)
             | DomEventData::DoubleClick(data) => {
                 self.adjust_element_coords(event.target, &data.coords, &mut data.element)

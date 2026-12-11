@@ -1,6 +1,8 @@
 use blitz_dom::{Document, EventDriver, EventHandler};
 use blitz_test_harness::{Harness, key_event, mouse_pointer_event};
-use blitz_traits::events::{DomEvent, DomEventData, DomEventKind, EventState, KeyState, UiEvent};
+use blitz_traits::events::{
+    DomEvent, DomEventData, DomEventKind, EventState, KeyState, UiEvent, UiEventData,
+};
 use blitz_traits::node_id::NodeId;
 use keyboard_types::{Key, Modifiers, NamedKey};
 use std::cell::RefCell;
@@ -62,7 +64,10 @@ fn click_form_events(harness: &mut Harness, selector: &str) -> Vec<RecordedFormE
     let ptr = mouse_pointer_event(x, y);
     dispatch_form_events(
         harness,
-        [UiEvent::PointerDown(ptr.clone()), UiEvent::PointerUp(ptr)],
+        [
+            UiEvent::untimed(UiEventData::PointerDown(ptr.clone())),
+            UiEvent::untimed(UiEventData::PointerUp(ptr)),
+        ],
     )
 }
 
@@ -78,19 +83,21 @@ fn press_key(harness: &mut Harness, key: Key) -> Vec<RecordedFormEvent> {
             _ => None,
         };
         if let Some(selector) = selector {
-            events.push(UiEvent::AppleStandardKeybinding(selector.into()));
+            events.push(UiEvent::untimed(UiEventData::AppleStandardKeybinding(
+                selector.into(),
+            )));
         }
     }
-    events.push(UiEvent::KeyDown(key_event(
+    events.push(UiEvent::untimed(UiEventData::KeyDown(key_event(
         key.clone(),
         KeyState::Pressed,
         Modifiers::empty(),
-    )));
-    events.push(UiEvent::KeyUp(key_event(
+    ))));
+    events.push(UiEvent::untimed(UiEventData::KeyUp(key_event(
         key,
         KeyState::Released,
         Modifiers::empty(),
-    )));
+    ))));
     dispatch_form_events(harness, events)
 }
 
@@ -98,12 +105,16 @@ fn type_chars(harness: &mut Harness, text: &str) -> Vec<RecordedFormEvent> {
     let events = text.chars().flat_map(|ch| {
         let key = Key::Character(ch.to_string());
         [
-            UiEvent::KeyDown(key_event(
+            UiEvent::untimed(UiEventData::KeyDown(key_event(
                 key.clone(),
                 KeyState::Pressed,
                 Modifiers::empty(),
-            )),
-            UiEvent::KeyUp(key_event(key, KeyState::Released, Modifiers::empty())),
+            ))),
+            UiEvent::untimed(UiEventData::KeyUp(key_event(
+                key,
+                KeyState::Released,
+                Modifiers::empty(),
+            ))),
         ]
     });
     dispatch_form_events(harness, events)
