@@ -2,10 +2,13 @@
 
 use blitz_traits::node_id::NodeId;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::StyleThreading;
 #[cfg(feature = "svg")]
 use crate::layout::damage::CONSTRUCT_BOX;
+use crate::document::DocumentFlags;
+use crate::layout::counters::element_styles_use_counters;
 use crate::node::Node;
 #[cfg(feature = "svg")]
 use markup5ever::{local_name, ns};
@@ -86,7 +89,8 @@ impl crate::document::BaseDocument {
 
             if token.should_traverse() {
                 // Style the elements, resolving their data
-                let mut traverser = RecalcStyle::new(context);
+                let mut traverser =
+                    RecalcStyle::new(context, self.flags.contains(DocumentFlags::HAS_COUNTERS));
                 // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
                 let parallel = matches!(self.style_threading, StyleThreading::Parallel);
                 let _traversal_lock = parallel.then(|| {
@@ -97,6 +101,10 @@ impl crate::document::BaseDocument {
                 let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
                 let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
                 style::driver::traverse_dom(&traverser, token, rayon_pool);
+                if traverser.has_counter_styles.into_inner() {
+                    self.flags
+                        .insert(DocumentFlags::HAS_COUNTERS | DocumentFlags::COUNTERS_DIRTY);
+                }
                 nodes_needing_style_image_flush =
                     std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
                 newly_hidden_nodes = traverser.newly_hidden_nodes.into_inner().unwrap();
@@ -203,7 +211,8 @@ impl crate::document::BaseDocument {
             let token = RecalcStyle::pre_traverse(BlitzNode(root), &context);
 
             if token.should_traverse() {
-                let mut traverser = RecalcStyle::new(context);
+                let mut traverser =
+                    RecalcStyle::new(context, self.flags.contains(DocumentFlags::HAS_COUNTERS));
                 let parallel = matches!(self.style_threading, StyleThreading::Parallel);
                 let _traversal_lock = parallel.then(|| {
                     PARALLEL_TRAVERSAL_LOCK
@@ -213,6 +222,10 @@ impl crate::document::BaseDocument {
                 let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
                 let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
                 style::driver::traverse_dom(&traverser, token, rayon_pool);
+                if traverser.has_counter_styles.into_inner() {
+                    self.flags
+                        .insert(DocumentFlags::HAS_COUNTERS | DocumentFlags::COUNTERS_DIRTY);
+                }
                 nodes_needing_style_image_flush =
                     std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
                 newly_hidden_nodes = traverser.newly_hidden_nodes.into_inner().unwrap();
@@ -355,16 +368,18 @@ pub struct RecalcStyle<'a> {
     newly_hidden_nodes: Mutex<Vec<NodeId>>,
     #[cfg(feature = "svg")]
     damaged_svg_roots: Mutex<Vec<NodeId>>,
+    has_counter_styles: AtomicBool,
 }
 
 impl<'a> RecalcStyle<'a> {
-    pub fn new(context: SharedStyleContext<'a>) -> Self {
+    pub fn new(context: SharedStyleContext<'a>, doc_has_counters: bool) -> Self {
         RecalcStyle {
             context,
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
             newly_hidden_nodes: Mutex::new(Vec::new()),
             #[cfg(feature = "svg")]
             damaged_svg_roots: Mutex::new(Vec::new()),
+            has_counter_styles: AtomicBool::new(doc_has_counters),
         }
     }
 }
@@ -402,6 +417,11 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
 
             if was_displayed && data.styles.is_display_none() {
                 self.newly_hidden_nodes.lock().unwrap().push(el.id);
+            }
+            if !self.has_counter_styles.load(Ordering::Relaxed)
+                && element_styles_use_counters(&data.styles)
+            {
+                self.has_counter_styles.store(true, Ordering::Relaxed);
             }
             sync_pseudo_element_styles(
                 el.0,

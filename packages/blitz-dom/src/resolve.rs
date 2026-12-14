@@ -211,6 +211,9 @@ impl BaseDocument {
         };
         let root_node_id = root_node.id;
 
+        self.resolve_counters();
+        timer.record_time("counters");
+
         // Non-incremental mode is "every node is damaged every frame": mark the
         // whole tree and let the same damage pipeline reconstruct and relayout
         // everything.
