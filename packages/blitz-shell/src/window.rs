@@ -404,6 +404,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         self.update_wakeup_deadline(now);
         let mut inner = self.doc.inner_mut();
         let (width, height) = inner.viewport().window_size;
+        let is_animating = inner.is_animating();
         let insets = self.safe_area_insets;
 
         #[cfg(feature = "custom-widget")]
@@ -426,6 +427,12 @@ impl<Rend: WindowRenderer> View<Rend> {
                 insets.top,
             )
         });
+
+        drop(inner);
+
+        if is_animating {
+            self.request_redraw();
+        }
 
         true
     }
