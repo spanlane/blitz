@@ -109,8 +109,8 @@ pub use document::{
     FocusSource, PlainDocument,
 };
 pub use markup5ever::{
-    LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName, local_name,
-    namespace_prefix, namespace_url, ns,
+    ExpandedName, LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName,
+    local_name, namespace_prefix, namespace_url, ns,
 };
 pub use mutator::DocumentMutator;
 pub use node::{Attribute, DocumentData, ElementData, Node, NodeData, TextNodeData};

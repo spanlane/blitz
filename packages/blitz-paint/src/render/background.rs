@@ -51,6 +51,7 @@ impl From<StyloBackgroundClip> for BoxModelBox {
 
             // TODO: support BorderArea
             StyloBackgroundClip::BorderArea => Self::BorderBox,
+            StyloBackgroundClip::BorderAreaText => Self::BorderBox,
             StyloBackgroundClip::Text => Self::BorderBox,
         }
     }
@@ -427,10 +428,15 @@ impl ElementCx<'_, '_> {
         let viewport_rect = Rect::new(
             0.0,
             0.0,
-            self.context.width as f64,
-            self.context.height as f64,
+            self.context.width as f64 / self.context.visual_zoom,
+            self.context.height as f64 / self.context.visual_zoom,
         );
-        let transform = Affine::translate((self.context.initial_x, self.context.initial_y));
+        let transform = if self.context.visual_zoom == 1.0 {
+            Affine::translate((self.context.initial_x, self.context.initial_y))
+        } else {
+            Affine::translate((self.context.initial_x, self.context.initial_y))
+                * Affine::scale(self.context.visual_zoom)
+        };
         (viewport_rect, transform)
     }
 
@@ -578,7 +584,7 @@ impl ElementCx<'_, '_> {
             y_ratio,
         );
 
-        let base_tile_transform = base_transform.pre_translate(Vec2 {
+        let base_transform = base_transform.pre_translate(Vec2 {
             x: x.translate,
             y: y.translate,
         });
@@ -586,7 +592,7 @@ impl ElementCx<'_, '_> {
 
         for hc in 0..y.count {
             for wc in 0..x.count {
-                let transform = base_tile_transform
+                let transform = base_transform
                     .pre_translate(Vec2 {
                         x: wc as f64 * x.stride,
                         y: hc as f64 * y.stride,

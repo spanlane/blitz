@@ -5,6 +5,7 @@ use blitz_traits::events::{
 };
 use blitz_traits::node_id::NodeId;
 use keyboard_types::{Key, Modifiers, NamedKey};
+use markup5ever::{QualName, local_name, ns};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -69,55 +70,6 @@ fn click_form_events(harness: &mut Harness, selector: &str) -> Vec<RecordedFormE
             UiEvent::untimed(UiEventData::PointerUp(ptr)),
         ],
     )
-}
-
-fn press_key(harness: &mut Harness, key: Key) -> Vec<RecordedFormEvent> {
-    let mut events = Vec::new();
-    #[cfg(target_os = "macos")]
-    if let Key::Named(named) = &key {
-        let selector = match named {
-            NamedKey::Home => Some("moveToBeginningOfLine:"),
-            NamedKey::ArrowLeft => Some("moveLeft:"),
-            NamedKey::Delete => Some("deleteForward:"),
-            NamedKey::Backspace => Some("deleteBackward:"),
-            _ => None,
-        };
-        if let Some(selector) = selector {
-            events.push(UiEvent::untimed(UiEventData::AppleStandardKeybinding(
-                selector.into(),
-            )));
-        }
-    }
-    events.push(UiEvent::untimed(UiEventData::KeyDown(key_event(
-        key.clone(),
-        KeyState::Pressed,
-        Modifiers::empty(),
-    ))));
-    events.push(UiEvent::untimed(UiEventData::KeyUp(key_event(
-        key,
-        KeyState::Released,
-        Modifiers::empty(),
-    ))));
-    dispatch_form_events(harness, events)
-}
-
-fn type_chars(harness: &mut Harness, text: &str) -> Vec<RecordedFormEvent> {
-    let events = text.chars().flat_map(|ch| {
-        let key = Key::Character(ch.to_string());
-        [
-            UiEvent::untimed(UiEventData::KeyDown(key_event(
-                key.clone(),
-                KeyState::Pressed,
-                Modifiers::empty(),
-            ))),
-            UiEvent::untimed(UiEventData::KeyUp(key_event(
-                key,
-                KeyState::Released,
-                Modifiers::empty(),
-            ))),
-        ]
-    });
-    dispatch_form_events(harness, events)
 }
 
 #[test]
@@ -191,94 +143,329 @@ fn radio_click_dispatches_input_and_change_only_when_newly_checked() {
     );
 }
 
+fn key_char(ch: &str) -> UiEvent {
+    UiEvent::untimed(UiEventData::KeyDown(key_event(
+        Key::Character(ch.to_string()),
+        KeyState::Pressed,
+        Modifiers::empty(),
+    )))
+}
+
+fn key_named(key: NamedKey) -> UiEvent {
+    UiEvent::untimed(UiEventData::KeyDown(key_event(
+        Key::Named(key),
+        KeyState::Pressed,
+        Modifiers::empty(),
+    )))
+}
+
+fn key_backspace() -> UiEvent {
+    #[cfg(target_os = "macos")]
+    {
+        UiEvent::untimed(UiEventData::AppleStandardKeybinding(
+            "deleteBackward:".into(),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        key_named(NamedKey::Backspace)
+    }
+}
+
+fn dispatch_event_log(
+    harness: &mut Harness,
+    events: impl IntoIterator<Item = UiEvent>,
+) -> Vec<(&'static str, NodeId, Option<String>)> {
+    #[derive(Clone, Default)]
+    struct Handler(Rc<RefCell<Vec<(&'static str, NodeId, Option<String>)>>>);
+
+    impl EventHandler for Handler {
+        fn handle_event(
+            &mut self,
+            _chain: &[NodeId],
+            event: &mut DomEvent,
+            _doc: &mut dyn Document,
+            _event_state: &mut EventState,
+        ) {
+            let value = match &event.data {
+                DomEventData::Input(d) | DomEventData::Change(d) => Some(d.value.clone()),
+                DomEventData::Blur(_)
+                | DomEventData::FocusOut(_)
+                | DomEventData::Focus(_)
+                | DomEventData::FocusIn(_)
+                | DomEventData::Submit(_) => None,
+                _ => return,
+            };
+            self.0
+                .borrow_mut()
+                .push((event.name(), event.target, value));
+        }
+    }
+
+    let out = Rc::new(RefCell::new(Vec::new()));
+    {
+        let mut doc = harness.base_mut();
+        let mut driver = EventDriver::new(&mut *doc, Handler(Rc::clone(&out)));
+        for event in events {
+            driver.handle_ui_event(event);
+        }
+    }
+    harness.pump();
+    Rc::try_unwrap(out).unwrap().into_inner()
+}
+
 #[test]
-fn text_input_and_textarea_commit_change_on_blur() {
+fn text_input_change_on_blur_only_when_value_changed() {
     let mut harness = Harness::from_html(
         r#"<html><body>
-            <input id="txt" type="text" style="width:80px;height:20px">
-            <textarea id="area" style="width:80px;height:40px"></textarea>
-            <div id="out" style="width:40px;height:20px">out</div>
+            <div id="wrap">
+                <input id="txt" type="text" value="hi" style="width:100px;height:24px">
+                <button id="other" style="width:60px;height:24px">Other</button>
+            </div>
         </body></html>"#,
     );
     let txt = harness.node("#txt");
-    let area = harness.node("#area");
+    let other = harness.node("#other");
+    let (tx, ty) = harness.center_of("#txt");
+    let (ox, oy) = harness.center_of("#other");
+    let click_txt = [
+        UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(tx, ty))),
+        UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(tx, ty))),
+    ];
+    let click_other = [
+        UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(ox, oy))),
+        UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(ox, oy))),
+    ];
 
-    assert!(click_form_events(&mut harness, "#txt").is_empty());
-    let typed = type_chars(&mut harness, "hi");
-    assert!(typed.iter().all(|e| e.name == "input"));
-
-    let focus_area = click_form_events(&mut harness, "#area");
-    assert_eq!(focus_area.len(), 1);
-    assert_eq!(
-        (
-            focus_area[0].name,
-            focus_area[0].target,
-            &focus_area[0].value[..]
-        ),
-        ("change", txt, "hi")
+    // Focus and blur without editing -> no change event.
+    let log = dispatch_event_log(
+        &mut harness,
+        click_txt.clone().into_iter().chain(click_other.clone()),
     );
+    assert!(!log.iter().any(|(name, _, _)| *name == "change"));
 
-    type_chars(&mut harness, "a");
-    let newline = press_key(&mut harness, Key::Named(NamedKey::Enter));
-    assert_eq!(newline.len(), 1);
-    assert_eq!(newline[0].name, "input");
-    type_chars(&mut harness, "b");
+    // Focus, edit, and blur -> change fires before blur and focusout.
+    let log = dispatch_event_log(
+        &mut harness,
+        click_txt
+            .clone()
+            .into_iter()
+            .chain([key_char("!")])
+            .chain(click_other.clone()),
+    );
+    let change_idx = log
+        .iter()
+        .position(|(name, target, val)| {
+            *name == "change" && *target == txt && val.as_deref() == Some("hi!")
+        })
+        .expect("change event should fire on blur");
+    let blur_idx = log
+        .iter()
+        .position(|(name, target, _)| *name == "blur" && *target == txt)
+        .expect("blur event should fire");
+    let focus_other_idx = log
+        .iter()
+        .position(|(name, target, _)| *name == "focus" && *target == other)
+        .expect("focus event should fire on other");
+    assert!(change_idx < blur_idx && blur_idx < focus_other_idx);
 
-    let blur_area = click_form_events(&mut harness, "#out");
-    assert_eq!(blur_area.len(), 1);
+    // Edit and revert back to committed value before blur -> no change event.
+    let log = dispatch_event_log(
+        &mut harness,
+        click_txt
+            .into_iter()
+            .chain([key_char("x"), key_backspace()])
+            .chain(click_other),
+    );
+    assert!(!log.iter().any(|(name, _, _)| *name == "change"));
+}
+
+#[test]
+fn text_input_enter_commits_change_once_and_before_submit() {
+    let mut harness = Harness::from_html(
+        r#"<html><body>
+            <form id="f">
+                <input id="txt" type="text" style="width:100px;height:24px">
+                <button id="other" type="button" style="width:60px;height:24px">Other</button>
+            </form>
+        </body></html>"#,
+    );
+    let form = harness.node("#f");
+    let txt = harness.node("#txt");
+    let (tx, ty) = harness.center_of("#txt");
+    let (ox, oy) = harness.center_of("#other");
+
+    // Focus, type "a", press Enter -> change fires before submit.
+    let log = dispatch_event_log(
+        &mut harness,
+        [
+            UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(tx, ty))),
+            UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(tx, ty))),
+            key_char("a"),
+            key_named(NamedKey::Enter),
+        ],
+    );
+    let change_idx = log
+        .iter()
+        .position(|(name, target, val)| {
+            *name == "change" && *target == txt && val.as_deref() == Some("a")
+        })
+        .expect("change event should fire on Enter");
+    let submit_idx = log
+        .iter()
+        .position(|(name, target, _)| *name == "submit" && *target == form)
+        .expect("submit event should fire on Enter");
+    assert!(change_idx < submit_idx);
+
+    // Pressing Enter again and then blurring without further edits -> no duplicate change.
+    let log = dispatch_event_log(
+        &mut harness,
+        [
+            key_named(NamedKey::Enter),
+            UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(ox, oy))),
+            UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(ox, oy))),
+        ],
+    );
+    assert!(!log.iter().any(|(name, _, _)| *name == "change"));
+}
+
+#[test]
+fn password_input_change_compares_and_dispatches_unmasked_value() {
+    let mut harness = Harness::from_html(
+        r#"<html><body>
+            <input id="password" type="password" value="a" style="width:100px;height:24px">
+            <button id="other" style="width:60px;height:24px">Other</button>
+        </body></html>"#,
+    );
+    let password = harness.node("#password");
+    click_form_events(&mut harness, "#password");
+    assert!(dispatch_form_events(&mut harness, [key_named(NamedKey::Enter)]).is_empty());
+
+    let events = dispatch_form_events(
+        &mut harness,
+        [key_backspace(), key_char("b"), key_named(NamedKey::Enter)],
+    );
     assert_eq!(
-        (
-            blur_area[0].name,
-            blur_area[0].target,
-            &blur_area[0].value[..]
-        ),
-        ("change", area, "a\nb")
+        events
+            .iter()
+            .filter(|event| event.name == "change")
+            .map(|event| (event.target, event.value.as_str()))
+            .collect::<Vec<_>>(),
+        [(password, "b")]
+    );
+    assert!(dispatch_form_events(&mut harness, [key_named(NamedKey::Enter)]).is_empty());
+
+    dispatch_form_events(&mut harness, [key_backspace()]);
+    let events = click_form_events(&mut harness, "#other");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.name == "change")
+            .map(|event| (event.target, event.value.as_str()))
+            .collect::<Vec<_>>(),
+        [(password, "")]
     );
 }
 
 #[test]
-fn reverting_text_input_before_blur_dispatches_no_change() {
+fn textarea_enter_does_not_commit_but_blur_does() {
     let mut harness = Harness::from_html(
         r#"<html><body>
-            <input id="txt" type="text" value="init" style="width:80px;height:20px">
-            <div id="out" style="width:40px;height:20px">out</div>
+            <textarea id="ta" style="width:120px;height:60px"></textarea>
+            <button id="other" style="width:60px;height:24px">Other</button>
         </body></html>"#,
     );
+    let ta = harness.node("#ta");
+    let (tx, ty) = harness.center_of("#ta");
+    let (ox, oy) = harness.center_of("#other");
 
-    click_form_events(&mut harness, "#txt");
-    press_key(&mut harness, Key::Named(NamedKey::Home));
-    type_chars(&mut harness, "x");
-    press_key(&mut harness, Key::Named(NamedKey::ArrowLeft));
-    let reverted = press_key(&mut harness, Key::Named(NamedKey::Delete));
-    assert_eq!(reverted.len(), 1);
-    assert_eq!(
-        (reverted[0].name, &reverted[0].value[..]),
-        ("input", "init")
+    let during_edit = dispatch_event_log(
+        &mut harness,
+        [
+            UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(tx, ty))),
+            UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(tx, ty))),
+            key_char("a"),
+            key_named(NamedKey::Enter),
+            key_char("b"),
+        ],
     );
+    assert!(!during_edit.iter().any(|(name, _, _)| *name == "change"));
 
-    assert!(click_form_events(&mut harness, "#out").is_empty());
+    let on_blur = dispatch_event_log(
+        &mut harness,
+        [
+            UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(ox, oy))),
+            UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(ox, oy))),
+        ],
+    );
+    let change_idx = on_blur
+        .iter()
+        .position(|(name, target, val)| {
+            *name == "change" && *target == ta && val.as_deref() == Some("a\nb")
+        })
+        .expect("textarea should fire change on blur");
+    let blur_idx = on_blur
+        .iter()
+        .position(|(name, target, _)| *name == "blur" && *target == ta)
+        .expect("blur should fire");
+    assert!(change_idx < blur_idx);
 }
 
 #[test]
-fn single_line_input_commits_change_on_enter_without_duplicate_on_blur() {
+fn programmatic_value_update_resets_committed_baseline_unless_unchanged() {
     let mut harness = Harness::from_html(
         r#"<html><body>
-            <input id="txt" type="text" style="width:80px;height:20px">
-            <div id="out" style="width:40px;height:20px">out</div>
+            <input id="txt" type="text" value="init" style="width:100px;height:24px">
+            <button id="other" style="width:60px;height:24px">Other</button>
         </body></html>"#,
     );
     let txt = harness.node("#txt");
+    let (tx, ty) = harness.center_of("#txt");
+    let (ox, oy) = harness.center_of("#other");
+    let value_attr = QualName::new(None, ns!(), local_name!("value"));
 
-    click_form_events(&mut harness, "#txt");
-    type_chars(&mut harness, "abc");
-
-    let submit = press_key(&mut harness, Key::Named(NamedKey::Enter));
-    assert_eq!(submit.len(), 1);
-    assert_eq!(
-        (submit[0].name, submit[0].target, &submit[0].value[..]),
-        ("change", txt, "abc")
+    // Focus input, change value programmatically, then blur -> no change event.
+    dispatch_event_log(
+        &mut harness,
+        [
+            UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(tx, ty))),
+            UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(tx, ty))),
+        ],
     );
+    {
+        let mut doc = harness.base_mut();
+        doc.mutate().set_attribute(txt, value_attr.clone(), "prog");
+    }
+    let log = dispatch_event_log(
+        &mut harness,
+        [
+            UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(ox, oy))),
+            UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(ox, oy))),
+        ],
+    );
+    assert!(!log.iter().any(|(name, _, _)| *name == "change"));
 
-    assert!(press_key(&mut harness, Key::Named(NamedKey::Enter)).is_empty());
-    assert!(click_form_events(&mut harness, "#out").is_empty());
+    // Controlled input: user types "!", framework echoes value="prog!" -> blur still fires change.
+    dispatch_event_log(
+        &mut harness,
+        [
+            UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(tx, ty))),
+            UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(tx, ty))),
+            key_char("!"),
+        ],
+    );
+    {
+        let mut doc = harness.base_mut();
+        doc.mutate().set_attribute(txt, value_attr, "prog!");
+    }
+    let log = dispatch_event_log(
+        &mut harness,
+        [
+            UiEvent::untimed(UiEventData::PointerDown(mouse_pointer_event(ox, oy))),
+            UiEvent::untimed(UiEventData::PointerUp(mouse_pointer_event(ox, oy))),
+        ],
+    );
+    assert!(log.iter().any(|(name, target, val)| {
+        *name == "change" && *target == txt && val.as_deref() == Some("prog!")
+    }));
 }

@@ -194,7 +194,7 @@ impl BaseDocument {
             return None;
         }
         let input_data = self.nodes.get(node_id)?.element_data()?.text_input_data()?;
-        (input_data.editor.is_cursor_visible() && input_data.editor.raw_selection().is_collapsed())
+        (input_data.editor.is_cursor_visible() && input_data.editor.selection_is_collapsed())
             .then_some(node_id)
     }
 

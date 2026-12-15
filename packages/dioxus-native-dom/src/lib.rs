@@ -18,8 +18,9 @@ pub use blitz_dom::{DocumentConfig, FocusOptions, FocusSource};
 pub use blitz_traits::events::{BlitzWheelPhase, BlitzWheelSource};
 pub use dioxus_document::DioxusDocument;
 pub use events::{
-    NativeFocusData, NativePointerData, NativeScrollData, NativeTouchData, NativeWheelData,
-    NodeHandle, synthetic_click_event, synthetic_form_event, synthetic_keyboard_event,
+    NativeBeforeInputData, NativeFocusData, NativePointerData, NativeScrollData, NativeTouchData,
+    NativeWheelData, NodeHandle, synthetic_click_event, synthetic_form_event,
+    synthetic_keyboard_event,
 };
 pub use write_once_attr::{CustomWidgetAttr, SubDocumentAttr};
 

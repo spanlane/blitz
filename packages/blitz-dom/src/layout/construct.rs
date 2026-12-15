@@ -445,23 +445,25 @@ fn collect_layout_children_with_wrap(
         // Handle text inputs
         let tag_name = el.name.local.as_ref();
         if matches!(tag_name, "input" | "textarea") {
-            let (is_text_entry, is_checkbox_or_radio) = doc.nodes[container_node_id]
+            let (is_text_entry, is_password, is_checkbox_or_radio) = doc.nodes[container_node_id]
                 .data
                 .downcast_element()
                 .map(|el| {
                     (
                         el.is_text_entry_input(),
+                        el.attr(local_name!("type"))
+                            .is_some_and(|t| t.eq_ignore_ascii_case("password")),
                         el.is_checkbox_input() || el.is_radio_input(),
                     )
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false));
             if tag_name == "textarea" {
                 doc.clear_descendants_layout_state(container_node_id);
-                create_text_editor(doc, container_node_id, true);
+                create_text_editor(doc, container_node_id, true, false);
                 return;
             } else if is_text_entry {
                 doc.clear_descendants_layout_state(container_node_id);
-                create_text_editor(doc, container_node_id, false);
+                create_text_editor(doc, container_node_id, false, is_password);
                 return;
             } else if is_checkbox_or_radio {
                 doc.clear_descendants_layout_state(container_node_id);
@@ -909,7 +911,12 @@ fn collect_complex_layout_children(
     out.maybe_push_anon_block(doc);
 }
 
-fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multiline: bool) {
+fn create_text_editor(
+    doc: &mut BaseDocument,
+    input_element_id: NodeId,
+    is_multiline: bool,
+    is_password: bool,
+) {
     // An input with a `placeholder` shows it, styled by the rules that target its `::placeholder`,
     // while it holds no text.
     let placeholder = doc.nodes[input_element_id]
@@ -920,7 +927,6 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
             let style = doc.lazy_pseudo_style(input_element_id, &PseudoElement::Placeholder)?;
             Some((text, style))
         });
-    let scale = doc.viewport.scale_f64() as f32;
     let node = &mut doc.nodes[input_element_id];
     let parley_style = node
         .primary_styles()
@@ -947,13 +953,13 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
     if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
         let mut text_input_data = TextInputData::new(is_multiline);
         text_input_data.editor.set_text(&initial_text);
-        text_input_data.sync_committed_value();
         element.special_data = SpecialElementData::TextInput(text_input_data);
 
         // An input focused before its editor existed (e.g. focused before the first layout)
-        // could not enable IME when it was focused, so enable it now.
+        // could not enable IME or snapshot its committed value when it was focused.
         if is_focussed {
             doc.shell_provider.set_ime_enabled(true);
+            doc.focused_input_committed_value = Some(initial_text);
         }
     }
 
@@ -967,12 +973,17 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
     let editor = &mut text_input_data.editor;
     style_text_editor(editor, parley_style, alignment, base_direction, scale);
     text_input_data.placeholder = placeholder.map(|(text, style)| {
-        let mut editor = Box::new(parley::PlainEditor::new(16.0));
+        let mut editor = Box::new(parley_web::TextEditor::new(16.0));
         let parley_style = stylo_to_parley::style(node_id, &style);
         style_text_editor(&mut editor, parley_style, alignment, base_direction, scale);
         editor.set_text(&text);
         TextInputPlaceholder { editor, style }
     });
+
+    // This runs again when the `type` attribute changes, which is what masks or reveals the value.
+    editor
+        .driver(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx)
+        .set_masked(is_password);
 
     // A single-line input never wraps, so its text is laid out now. A textarea's is laid out once
     // layout knows its width.
@@ -991,7 +1002,7 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
 
 /// Gives a text input's editor, or its placeholder's, the font, line, and wrapping of `style`.
 fn style_text_editor(
-    editor: &mut parley::PlainEditor<TextBrush>,
+    editor: &mut parley_web::TextEditor<TextBrush>,
     style: parley::TextStyle<'static, 'static, TextBrush>,
     alignment: parley::layout::Alignment,
     base_direction: parley::BaseDirection,

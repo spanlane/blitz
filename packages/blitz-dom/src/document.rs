@@ -20,14 +20,14 @@ use crate::url::DocumentUrl;
 use crate::util::ImageType;
 use crate::{
     DocumentConfig, DocumentMutator, DummyHtmlParserProvider, ElementData, EventDriver,
-    HtmlParserProvider, Node, NodeData, NoopEventHandler, StyleThreading, TextNodeData,
+    HtmlParserProvider, Node, NodeData, NoopEventHandler, StyleThreading, TextNodeData, nsname,
 };
 use bitflags::bitflags;
 use blitz_traits::devtools::DevtoolSettings;
 use blitz_traits::events::{
     BlitzFocusEvent, BlitzImeEvent, BlitzInputEvent, BlitzKeyEvent, BlitzPointerEvent,
-    BlitzPointerId, BlitzResizeEvent, DomEvent, DomEventData, EventDispatchSource, HitResult,
-    MouseEventButtons, PointerCoords, UiEvent,
+    BlitzPointerId, BlitzResizeEvent, BlitzViewportResizeEvent, DomEvent, DomEventData,
+    EventDispatchSource, HitResult, MouseEventButtons, PointerCoords, UiEvent,
 };
 use blitz_traits::navigation::{DummyNavigationProvider, NavigationProvider};
 use blitz_traits::net::{AbortSignal, DummyNetProvider, NetProvider, Request, http};
@@ -38,8 +38,8 @@ use cursor_icon::CursorIcon;
 use keyboard_types::{Key, Modifiers, NamedKey};
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, local_name, ns};
-use parley::{FontContext, PlainEditorDriver};
-use parley_web::InlineBuilderScratch;
+use parley::FontContext;
+use parley_web::{InlineBuilderScratch, TextEditorDriver};
 use selectors::matching::QuirksMode;
 use smallvec::SmallVec;
 use std::any::Any;
@@ -62,7 +62,7 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::MediaType;
 use style::properties::ComputedValues;
 use style::properties::style_structs::Font;
-use style::selector_parser::{PseudoElement, ServoElementSnapshot};
+use style::selector_parser::{PseudoElement, ServoElementSnapshot, SnapshotFlags};
 use style::servo_arc::Arc as ServoArc;
 use style::stylist::RuleInclusion;
 use style::values::GenericAtomIdent;
@@ -292,6 +292,7 @@ pub struct BaseDocument {
     pub(crate) devtool_settings: DevtoolSettings,
     // Viewport details such as the dimensions, HiDPI scale, and zoom factor,
     pub(crate) viewport: Viewport,
+    viewport_initialized: bool,
     /// CSS media type used to evaluate `@media` rules.
     pub(crate) media_type: MediaType,
     /// Changes to the stylist [`Device`] that have been requested since the
@@ -379,6 +380,9 @@ pub struct BaseDocument {
     pub(crate) last_focus_options: FocusOptions,
     /// Caret blinking phase and window-focus state for focused text inputs.
     pub(crate) caret_blink: CaretBlinkState,
+    /// The last committed value of the currently focused text input (if any), used to
+    /// decide whether to dispatch a `change` event on Enter or blur.
+    pub(crate) focused_input_committed_value: Option<String>,
     /// The node which is currently active via pointer press (if any)
     pub(crate) active_node_id: Option<NodeId>,
     /// The node which is currently armed/active via Space keydown (if any)
@@ -603,6 +607,7 @@ impl BaseDocument {
             animations: DocumentAnimationSet::default(),
             snapshots,
             nodes_to_id,
+            viewport_initialized: viewport.window_size != (0, 0),
             viewport,
             media_type,
             pending_device_changes: DeviceChanges::empty(),
@@ -632,6 +637,7 @@ impl BaseDocument {
             had_keyboard_event: true,
             last_focus_options: FocusOptions::default(),
             caret_blink: CaretBlinkState::default(),
+            focused_input_committed_value: None,
             active_node_id: None,
             keyboard_active_node_id: None,
             mousedown_node_id: None,
@@ -859,8 +865,8 @@ impl BaseDocument {
         #[cfg(feature = "tracing")]
         tracing::info!("Fetching image {url}");
         self.pending_images
-            .insert(request_url.clone(), vec![waiting]);
-        let mut request = self.build_request(url);
+            .insert(request_url, vec![waiting]);
+        let mut request = self.build_request(url.clone());
         request.headers.insert(
             http::header::ACCEPT,
             http::HeaderValue::from_static("image/*, */*;q=0.8"),
@@ -872,8 +878,9 @@ impl BaseDocument {
                 self.tx.clone(),
                 self.id(),
                 None, // Don't pass node_id, we'll handle it via pending_images
+                url,
                 self.shell_provider.clone(),
-                ImageHandler::with_request_url(image_type, self.font_ctx.clone(), request_url),
+                ImageHandler::new(image_type, self.font_ctx.clone()),
             ),
         );
     }
@@ -933,10 +940,10 @@ impl BaseDocument {
     /// [`set_focus_to`](Self::set_focus_to), embedder code) can generate them without
     /// access to a driver.
     ///
-    /// A `scroll` or `resize` event replaces an event of the same kind for the same target
-    /// at the back of the queue, so several of them queued before the queue is drained
-    /// dispatch one event with the latest data. Only the back of the queue is considered,
-    /// which keeps these events in order relative to other events.
+    /// A `scroll`, `resize`, or `viewportresize` event replaces an event of the same
+    /// kind for the same target at the back of the queue, so several of them queued before
+    /// the queue is drained dispatch one event with the latest data. Only the back of the
+    /// queue is considered, which keeps these events in order relative to other events.
     pub fn queue_event(&mut self, event: DomEvent) {
         self.pending_events.push(event);
     }
@@ -1386,6 +1393,7 @@ impl BaseDocument {
             self.focus_node_id = None;
             self.last_focus_options = FocusOptions::default();
             self.reset_caret_blink();
+            self.focused_input_committed_value = None;
             self.has_changes = true;
         }
         if self.mousedown_node_id == Some(node_id) {
@@ -1606,9 +1614,9 @@ impl BaseDocument {
                                 self.tx.clone(),
                                 self.id,
                                 Some(node_id),
+                                resolved_href,
                                 self.shell_provider.clone(),
                                 StylesheetHandler {
-                                    source_url: resolved_href,
                                     guard: self.guard.clone(),
                                     net_provider: self.net_provider.clone(),
                                     abort_signal: self.abort_signal.clone(),
@@ -1726,9 +1734,10 @@ impl BaseDocument {
 
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
         if let Some(media) = self.nodes[node_id].element_data().and_then(|element| {
-            element.attrs.iter().find(|attr| {
-                attr.name.ns == markup5ever::ns!() && attr.name.local == local_name!("media")
-            })
+            element
+                .attrs
+                .iter()
+                .find(|attr| attr.name.expanded() == nsname!("media"))
         }) {
             self.set_stylesheet_media(&stylesheet, &media.value);
         }
@@ -1816,38 +1825,32 @@ impl BaseDocument {
         let resource = match res.result {
             Ok(resource) => resource,
             Err(err) => {
-                if let Some(url) = res.request_url.as_deref().or(res.resolved_url.as_deref()) {
-                    let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        url = url,
-                        waiting_nodes = waiting_nodes.len(),
-                        error = err.as_str(),
-                        "Resource load failed"
-                    );
-                    #[cfg(not(feature = "tracing"))]
-                    let _ = err;
-                    for (node_id, image_type) in waiting_nodes {
-                        if image_type == ImageType::Image
-                            && self.get_node(node_id).is_some_and(|node| {
-                                node.element_data().is_some_and(|element| {
-                                    element.name.ns == ns!(html)
-                                        && element.name.local == local_name!("img")
-                                })
+                let url = res.request_url.as_str();
+                let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    url = url,
+                    waiting_nodes = waiting_nodes.len(),
+                    error = err.as_str(),
+                    "Resource load failed"
+                );
+                #[cfg(not(feature = "tracing"))]
+                let _ = err;
+                for (node_id, image_type) in waiting_nodes {
+                    if image_type == ImageType::Image
+                        && self.get_node(node_id).is_some_and(|node| {
+                            node.element_data().is_some_and(|element| {
+                                element.name.ns == ns!(html)
+                                    && element.name.local == local_name!("img")
                             })
-                            && self
-                                .resolved_image_src(node_id)
-                                .is_some_and(|src| src.as_str() == url)
-                        {
-                            let timestamp = self.frame_time();
-                            self.queue_ua_event(node_id, DomEventData::Error, timestamp);
-                        }
+                        })
+                        && self
+                            .resolved_image_src(node_id)
+                            .is_some_and(|src| src.as_str() == url)
+                    {
+                        let timestamp = self.frame_time();
+                        self.queue_ua_event(node_id, DomEventData::Error, timestamp);
                     }
-                } else {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(error = err.as_str(), "Resource load failed (no url)");
-                    #[cfg(not(feature = "tracing"))]
-                    let _ = err;
                 }
                 return;
             }
@@ -1869,25 +1872,13 @@ impl BaseDocument {
             Resource::Image(_kind, width, height, image_data) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
-
-                let Some(request_url) = res.request_url.as_deref().or(res.resolved_url.as_deref())
-                else {
-                    return;
-                };
-
-                self.apply_loaded_image(request_url, res.resolved_url.as_deref(), image);
+                self.apply_loaded_image(&res.request_url, res.resolved_url.as_deref(), image);
             }
             #[cfg(feature = "svg")]
             Resource::Svg(_kind, svg) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Svg(svg);
-
-                let Some(request_url) = res.request_url.as_deref().or(res.resolved_url.as_deref())
-                else {
-                    return;
-                };
-
-                self.apply_loaded_image(request_url, res.resolved_url.as_deref(), image);
+                self.apply_loaded_image(&res.request_url, res.resolved_url.as_deref(), image);
             }
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {
@@ -2130,9 +2121,11 @@ impl BaseDocument {
             if needs_attrs {
                 snapshot.attrs = attrs;
                 snapshot.changed_attrs = changed_attrs;
-                snapshot.class_changed = true;
-                snapshot.id_changed = true;
-                snapshot.other_attributes_changed = true;
+                snapshot.flags.insert(
+                    SnapshotFlags::CLASS_CHANGED
+                        | SnapshotFlags::ID_CHANGED
+                        | SnapshotFlags::OTHER_ATTRIBUTES_CHANGED,
+                );
             } else if let Some(attr) = changed_attr {
                 if !snapshot.changed_attrs.iter().any(|name| name.0 == *attr) {
                     snapshot.changed_attrs.push(GenericAtomIdent(attr.clone()));
@@ -2145,9 +2138,13 @@ impl BaseDocument {
                     state: Some(*self.nodes[node_id].element_state()),
                     attrs,
                     changed_attrs,
-                    class_changed: needs_attrs,
-                    id_changed: needs_attrs,
-                    other_attributes_changed: needs_attrs,
+                    flags: if needs_attrs {
+                        SnapshotFlags::CLASS_CHANGED
+                            | SnapshotFlags::ID_CHANGED
+                            | SnapshotFlags::OTHER_ATTRIBUTES_CHANGED
+                    } else {
+                        SnapshotFlags::empty()
+                    },
                 },
             );
         }
@@ -2570,27 +2567,51 @@ impl BaseDocument {
                     node.remove_focus_within()
                 });
             }
+            self.commit_focused_input_change(id, timestamp);
             self.focus_node_id = None;
             self.last_focus_options = FocusOptions::default();
             self.reset_caret_blink();
+            self.focused_input_committed_value = None;
             self.has_changes = true;
             self.shell_provider.request_redraw();
 
-            self.queue_text_input_change_at(id, timestamp);
             self.queue_ua_event(id, DomEventData::Blur(BlitzFocusEvent), timestamp);
             self.queue_ua_event(id, DomEventData::FocusOut(BlitzFocusEvent), timestamp);
         }
     }
 
-    /// Commit a text input's pending edits when it loses focus, queueing a `change` event
-    /// for it if its value differs from the last committed one.
-    fn queue_text_input_change_at(&mut self, node_id: NodeId, timestamp: Timestamp) {
-        if let Some(value) = self
-            .get_node_mut(node_id)
-            .and_then(|node| node.element_data_mut())
-            .and_then(|el| el.text_input_data_mut())
-            .and_then(|input| input.commit_change())
-        {
+    /// Snapshot the currently focused text input's value as its committed baseline for
+    /// `change` event detection, or clear the baseline if the focused node is not a text input.
+    pub(crate) fn snapshot_focused_input_value(&mut self) {
+        self.focused_input_committed_value = self
+            .focus_node_id
+            .and_then(|id| self.nodes.get(id))
+            .and_then(|n| n.element_data())
+            .and_then(|e| e.text_input_data())
+            .map(|input| input.editor.raw_text().to_string());
+    }
+
+    /// If `node_id` is the focused text input and its current value differs from the last
+    /// committed baseline, queue a `change` event and update the baseline.
+    pub(crate) fn commit_focused_input_change(&mut self, node_id: NodeId, timestamp: Timestamp) {
+        if self.focus_node_id != Some(node_id) {
+            return;
+        }
+        let Some(committed) = self.focused_input_committed_value.as_deref() else {
+            return;
+        };
+        let Some(current) = self
+            .nodes
+            .get(node_id)
+            .and_then(|n| n.element_data())
+            .and_then(|e| e.text_input_data())
+            .map(|input| input.editor.raw_text())
+        else {
+            return;
+        };
+        if current != committed {
+            let value = current.to_string();
+            self.focused_input_committed_value = Some(value.clone());
             self.queue_ua_event(
                 node_id,
                 DomEventData::Change(BlitzInputEvent { value }),
@@ -2731,8 +2752,13 @@ impl BaseDocument {
             });
         }
 
+        if let Some(id) = old_focus_node_id {
+            self.commit_focused_input_change(id, timestamp);
+        }
+
         self.focus_node_id = Some(focus_node_id);
         self.reset_caret_blink();
+        self.snapshot_focused_input_value();
         if !options.prevent_scroll && source != FocusSource::Pointer {
             self.scroll_into_view_for_focus(focus_node_id);
         }
@@ -2744,7 +2770,6 @@ impl BaseDocument {
         self.shell_provider.request_redraw();
 
         if let Some(id) = old_focus_node_id {
-            self.queue_text_input_change_at(id, timestamp);
             self.queue_ua_event(id, DomEventData::Blur(BlitzFocusEvent), timestamp);
             self.queue_ua_event(id, DomEventData::FocusOut(BlitzFocusEvent), timestamp);
         }
@@ -3449,11 +3474,24 @@ impl BaseDocument {
 
         let media_data = make_media_data(&self.viewport, self.media_type.clone());
         let device = self.stylist.device_mut();
+        let new_css_size = media_data.viewport_size;
+        let viewport_size_changed = device.viewport_size() != new_css_size;
         let old_viewport_size = device.au_viewport_size();
         device.set_media_data(media_data);
         let viewport_units_changed =
             old_viewport_size != device.au_viewport_size() && device.used_viewport_size();
         self.restyle_for_device_change(viewport_units_changed);
+
+        if viewport_size_changed && std::mem::replace(&mut self.viewport_initialized, true) {
+            self.queue_ua_event(
+                self.root_node().id,
+                DomEventData::ViewportResize(BlitzViewportResizeEvent {
+                    width: new_css_size.width,
+                    height: new_css_size.height,
+                }),
+                self.frame_time,
+            );
+        }
 
         // Text is shaped at a specific scale factor, so cached inline layouts
         // must be invalidated when the scale changes, as must every node's
@@ -3918,7 +3956,7 @@ impl BaseDocument {
     pub fn with_text_input(
         &mut self,
         node_id: NodeId,
-        cb: impl FnOnce(PlainEditorDriver<TextBrush>),
+        cb: impl FnOnce(TextEditorDriver<TextBrush>),
     ) {
         let Some(node) = self.nodes.get_mut(node_id) else {
             return;
@@ -5127,7 +5165,7 @@ mod font_face_override_tests {
         let response = ResourceLoadResponse {
             request_id: 0,
             node_id: None,
-            request_url: None,
+            request_url: String::from("test://aliased-family"),
             resolved_url: Some(String::from("test://aliased-family")),
             result: Ok(Resource::Font(
                 blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),

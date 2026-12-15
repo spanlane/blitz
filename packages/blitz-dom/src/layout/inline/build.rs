@@ -33,7 +33,7 @@ use crate::{
 };
 use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
 
-type Builder<'a> = InlineBuilder<'a, TextBrush, NodeId>;
+type Builder<'a> = InlineBuilder<'a, TextBrush>;
 
 #[inline]
 fn uses_unrestricted_line_break(style: &parley::TextStyle<'_, '_, TextBrush>) -> bool {
@@ -74,7 +74,7 @@ impl LineBreakModeTracker {
         unrestricted: bool,
     ) {
         let start = builder.text().len();
-        builder.push_generated_text(node_id, text);
+        builder.push_generated_text(node_id.as_u64(), text);
         let end = builder.text().len();
         self.record_range(start, end, unrestricted);
     }
@@ -87,7 +87,7 @@ impl LineBreakModeTracker {
         unrestricted: bool,
     ) {
         let start = builder.text().len();
-        builder.push_text(node_id, text);
+        builder.push_text(node_id.as_u64(), text);
         let end = builder.text().len();
         self.record_range(start, end, unrestricted);
     }
@@ -361,7 +361,7 @@ pub(crate) fn build_inline_layout_into(
                     {
                         if *tag_name == local_name!("br") {
                             // TODO: update span id for br spans
-                            builder.push_line_break(node_id);
+                            builder.push_line_break(node_id.as_u64());
                         } else if node.before().is_some()
                             || !node.children.is_empty()
                             || node.after().is_some()
@@ -386,6 +386,7 @@ pub(crate) fn build_inline_layout_into(
                         }
                     }
                     (_, _) => {
+                        let id = node_id.as_u64();
                         let position = style
                             .map(|s| s.clone_position())
                             .unwrap_or(PositionProperty::Static);
@@ -393,20 +394,17 @@ pub(crate) fn build_inline_layout_into(
                         let (kind, text_index) = if position.is_absolutely_positioned() {
                             (
                                 InlineLayoutBoxKind::Absolute,
-                                builder.push_out_of_flow_box(node_id),
+                                builder.push_out_of_flow_box(id),
                             )
                         } else if cfg!(feature = "floats") && float.is_floating() {
-                            let floated_box = FloatedBox {
-                                id: node_id.as_u64(),
-                                index: 0,
-                            };
+                            let floated_box = FloatedBox { id, index: 0 };
                             (
                                 InlineLayoutBoxKind::Floated,
-                                builder.push_floated_box(node_id, floated_box),
+                                builder.push_floated_box(id, floated_box),
                             )
                         } else {
                             let inline_box = InlineBox {
-                                id: node_id.as_u64(),
+                                id,
                                 index: 0,
                                 width: 0.0,
                                 height: 0.0,
@@ -417,7 +415,7 @@ pub(crate) fn build_inline_layout_into(
                             };
                             (
                                 InlineLayoutBoxKind::Inline,
-                                builder.push_inline_box(node_id, inline_box),
+                                builder.push_inline_box(id, inline_box),
                             )
                         };
                         boxes.push(InlineLayoutBox {

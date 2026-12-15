@@ -347,6 +347,7 @@ pub(crate) fn handle_pointermove(
             (scroll_offset, 0.0)
         };
 
+        let previous_selection = text_input_data.selection_endpoints();
         text_input_data.extend_selection_to_point(
             &mut doc.font_ctx.lock().unwrap(),
             &mut doc.layout_ctx,
@@ -355,6 +356,9 @@ pub(crate) fn handle_pointermove(
                 y: hit.y - content_box_offset.y + scroll_y,
             },
         );
+        if let Some(selection) = text_input_data.selection_change(previous_selection) {
+            doc.queue_ua_event(target, DomEventData::Select(selection), timestamp);
+        }
 
         if doc.focus_node_id == Some(target) {
             doc.reset_caret_blink();
@@ -527,16 +531,20 @@ pub(crate) fn handle_pointerdown(
             let click_count = doc.click_count;
             let node = &mut doc.nodes[actual_target];
             let el = node.data.downcast_element_mut().unwrap();
-            if let SpecialElementData::TextInput(ref mut text_input_data) = el.special_data {
-                let mut font_ctx = doc.font_ctx.lock().unwrap();
-                text_input_data.click_at_point(
-                    &mut font_ctx,
-                    &mut doc.layout_ctx,
-                    point,
-                    click_count,
-                    mods.shift(),
-                );
-            }
+            let selection =
+                if let SpecialElementData::TextInput(ref mut text_input_data) = el.special_data {
+                    let previous_selection = text_input_data.selection_endpoints();
+                    text_input_data.click_at_point(
+                        &mut doc.font_ctx.lock().unwrap(),
+                        &mut doc.layout_ctx,
+                        point,
+                        click_count,
+                        mods.shift(),
+                    );
+                    text_input_data.selection_change(previous_selection)
+                } else {
+                    None
+                };
 
             if moves_focus {
                 doc.set_focus_to_with_source_at(hit.node_id, FocusSource::Pointer, timestamp);
@@ -544,6 +552,9 @@ pub(crate) fn handle_pointerdown(
             if doc.focus_node_id == Some(actual_target) {
                 doc.reset_caret_blink();
                 doc.shell_provider.request_redraw();
+            }
+            if let Some(selection) = selection {
+                doc.queue_ua_event(actual_target, DomEventData::Select(selection), timestamp);
             }
         }
     }
@@ -714,6 +725,13 @@ pub(crate) fn handle_click(
 
             let el = doc.nodes[node_id].data.downcast_element_mut().unwrap();
 
+            if el.is_reset_button() {
+                if let Some(form_owner) = doc.controls_to_form.get(&node_id).copied() {
+                    doc.queue_reset_form(form_owner, timestamp);
+                }
+                break 'matched;
+            }
+
             if let SpecialElementData::TextInput(_) = el.special_data {
                 break 'matched;
             }
@@ -842,9 +860,7 @@ pub(crate) fn handle_click(
                         tracing::info!("Clicked link without href: {:?}", el.attrs());
                     }
                 }
-                local_name!("input") | local_name!("button")
-                    if el.is_submit_button() || el.is_submit_input() =>
-                {
+                local_name!("input") | local_name!("button") if el.is_submit_button() => {
                     if let Some(form_owner) = doc.controls_to_form.get(&node_id).copied() {
                         doc.queue_submit_form(form_owner, Some(node_id), timestamp);
                     }
@@ -862,7 +878,7 @@ pub(crate) fn handle_click(
                             .set(qual_name!("value", html), &file.to_string_lossy());
                     }
                     let text_content = match files.len() {
-                        0 => "No Files Selected".to_string(),
+                        0 => crate::form::EMPTY_FILE_INPUT_LABEL.to_string(),
                         1 => files
                             .first()
                             .unwrap()

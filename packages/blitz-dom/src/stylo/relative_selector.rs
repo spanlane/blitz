@@ -396,7 +396,7 @@ fn inherit_relative_selector_search_direction(
 fn relative_selector_invalidated(element: BlitzNode, result: &InvalidationResult) {
     if result.has_invalidated_self()
         || result.has_invalidated_descendants()
-        || result.has_invalidated_siblings()
+        || result.has_invalidated_siblings_or_sibling_descendants()
     {
         // Siblings share the anchor's parent, which this marks too.
         element.mark_ancestors_dirty();

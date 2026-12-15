@@ -24,6 +24,7 @@ use super::{BlockContext, LayoutPassState, resolve_calc_value};
 use crate::document::BaseDocument;
 use crate::dom_node_id;
 use crate::node::Node;
+use style::computed_values::position::T as Position;
 use stylo_taffy::WritingMode;
 use stylo_taffy::WritingModeExt;
 use taffy::{
@@ -548,7 +549,7 @@ impl BaseDocument {
             pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
             pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
             let cb_id = node.containing_block();
-            if node.taffy_position() == taffy::Position::Fixed
+            if node.position() == Position::Fixed
                 && let Some(cb) = cb_id.and_then(|id| self.nodes.get(id))
                 && cb.is_root_element()
             {
@@ -577,7 +578,7 @@ impl BaseDocument {
         pos.x += layout.location.x - node.scroll_offset().x as f32;
         pos.y += layout.location.y - node.scroll_offset().y as f32;
         let cb_id = node.containing_block();
-        if node.taffy_position() == taffy::Position::Fixed
+        if node.position() == Position::Fixed
             && let Some(cb) = cb_id.and_then(|id| self.nodes.get(id))
             && cb.is_root_element()
         {
@@ -625,7 +626,7 @@ impl BaseDocument {
         };
         pos.x += location.x - placer.scroll_offset().x as f32;
         pos.y += location.y - placer.scroll_offset().y as f32;
-        if placer.taffy_position() == taffy::Position::Fixed
+        if placer.position() == Position::Fixed
             && let Some(cb) = placer.containing_block().and_then(|id| self.nodes.get(id))
             && cb.is_root_element()
         {

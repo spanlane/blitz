@@ -11,7 +11,10 @@ use crate::{
 use blitz_traits::node_id::NodeId;
 use blitz_traits::{
     SmolStr,
-    events::{BlitzInputEvent, BlitzKeyEvent, DomEventData},
+    events::{
+        BlitzBeforeInputEvent, BlitzClipboardEvent, BlitzInputEvent, BlitzInputType, BlitzKeyEvent,
+        DomEvent, DomEventData,
+    },
     time::Timestamp,
 };
 use keyboard_types::{Key, Modifiers, NamedKey};
@@ -55,23 +58,26 @@ pub(crate) fn handle_key_or_input_event(
             return;
         }
 
-        // Handle copy (Ctrl+C/Cmd+C) for text selection when no text input is focused
-        if event.state.is_pressed() {
-            let action_mod = event.modifiers.contains(ACTION_MOD);
-            if action_mod && action_key(event) == Some('c') {
-                // Check if we have a text selection (and no focused text input)
-                let has_focused_text_input = doc.focus_node_id.is_some_and(|id| {
-                    doc.get_node(id)
-                        .and_then(|n| n.element_data())
-                        .is_some_and(|e| e.text_input_data().is_some())
-                });
-
-                if !has_focused_text_input {
-                    if let Some(text) = doc.get_selected_text() {
-                        let _ = doc.shell_provider.set_clipboard_text(text);
-                        return;
-                    }
+        if event.state.is_pressed()
+            && event.modifiers.contains(ACTION_MOD)
+            && let Some(key) = action_key(event)
+        {
+            let data = match key {
+                'c' => Some(DomEventData::Copy(BlitzClipboardEvent::for_copy_or_cut())),
+                'x' => Some(DomEventData::Cut(BlitzClipboardEvent::for_copy_or_cut())),
+                'v' => {
+                    let _ = doc.shell_provider.request_clipboard_text();
+                    return;
                 }
+                _ => None,
+            };
+            if let Some(data) = data {
+                let target = doc
+                    .focus_node_id
+                    .or_else(|| doc.find_body_node().map(|body| body.id))
+                    .unwrap_or(target);
+                doc.queue_ua_event(target, data, timestamp);
+                return;
             }
         }
 
@@ -93,38 +99,70 @@ pub(crate) fn handle_key_or_input_event(
             .element_data()
             .is_some_and(|el| el.text_input_data().is_some());
 
+        if let KeyboardOrTextInputEvent::AppleStandardKeyBinding(command) = &event {
+            match command.as_str() {
+                "copy:" => {
+                    doc.queue_ua_event(
+                        node_id,
+                        DomEventData::Copy(BlitzClipboardEvent::for_copy_or_cut()),
+                        timestamp,
+                    );
+                    return;
+                }
+                "cut:" => {
+                    doc.queue_ua_event(
+                        node_id,
+                        DomEventData::Cut(BlitzClipboardEvent::for_copy_or_cut()),
+                        timestamp,
+                    );
+                    return;
+                }
+                "paste:" => {
+                    let _ = doc.shell_provider.request_clipboard_text();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if is_active_focus && has_text_input {
-            let generated_event = {
+            let (generated_event, selection) = {
                 let node = &mut doc.nodes[node_id];
                 let input_data = node
                     .element_data_mut()
                     .and_then(|el| el.text_input_data_mut())
                     .unwrap();
-                match event {
+                let previous_selection = input_data.selection_endpoints();
+                let generated_event = match event {
                     KeyboardOrTextInputEvent::KeyDown(blitz_key_event) => input_data
                         .apply_keydown_event(
                             &mut doc.font_ctx.lock().unwrap(),
                             &mut doc.layout_ctx,
-                            &*doc.shell_provider,
                             blitz_key_event,
                         ),
-                    KeyboardOrTextInputEvent::KeyPress(blitz_key_event) => input_data
-                        .apply_keypress_event(
-                            &mut doc.font_ctx.lock().unwrap(),
-                            &mut doc.layout_ctx,
-                            blitz_key_event,
-                        ),
+                    KeyboardOrTextInputEvent::KeyPress(blitz_key_event) => {
+                        input_data.apply_keypress_event(blitz_key_event)
+                    }
                     KeyboardOrTextInputEvent::AppleStandardKeyBinding(command) => input_data
                         .apply_apple_standard_keybinding(
                             &mut doc.font_ctx.lock().unwrap(),
                             &mut doc.layout_ctx,
-                            &*doc.shell_provider,
                             &command,
                         ),
-                }
+                };
+                let selection = if matches!(generated_event, Some(GeneratedTextInputEvent::Select))
+                {
+                    input_data.selection_change(previous_selection)
+                } else {
+                    None
+                };
+                (generated_event, selection)
             };
 
             if let Some(generated_event) = generated_event {
+                if let Some(selection) = selection {
+                    doc.queue_ua_event(node_id, DomEventData::Select(selection), timestamp);
+                }
                 doc.apply_generated_text_input_event(node_id, generated_event, timestamp);
             }
             return;
@@ -384,7 +422,92 @@ pub(crate) fn handle_keyup_event(
     }
 }
 
+pub(crate) fn handle_before_input_event(
+    doc: &mut BaseDocument,
+    target: NodeId,
+    event: &BlitzBeforeInputEvent,
+    timestamp: Timestamp,
+    default_prevented: bool,
+) {
+    let Some(node) = doc.nodes.get_mut(target) else {
+        return;
+    };
+    let Some(input_data) = node
+        .element_data_mut()
+        .and_then(|el| el.text_input_data_mut())
+    else {
+        return;
+    };
+
+    if event.input_type == BlitzInputType::DeleteByCut {
+        let Some(text) = input_data.editor.selected_text() else {
+            return;
+        };
+        let _ = doc.shell_provider.set_clipboard_text(text.to_owned());
+    }
+    if default_prevented {
+        return;
+    }
+
+    let generated_event = input_data.apply_before_input_event(
+        &mut doc.font_ctx.lock().unwrap(),
+        &mut doc.layout_ctx,
+        event,
+    );
+    if let Some(generated_event) = generated_event {
+        doc.apply_generated_text_input_event(target, generated_event, timestamp);
+    }
+}
+
 impl BaseDocument {
+    pub(super) fn handle_clipboard_event(&mut self, event: &DomEvent, default_prevented: bool) {
+        if !event.is_trusted() {
+            return;
+        }
+
+        let input = self
+            .get_node(event.target)
+            .and_then(|node| node.element_data())
+            .and_then(|el| el.text_input_data());
+        let before_input = match &event.data {
+            DomEventData::Copy(data) | DomEventData::Cut(data) if default_prevented => {
+                if let Some(text) = data.clipboard_data().get_data("text/plain") {
+                    let _ = self.shell_provider.set_clipboard_text(text);
+                }
+                None
+            }
+            DomEventData::Copy(_) => {
+                let text = match input {
+                    Some(input) => input.editor.selected_text().map(str::to_owned),
+                    None => self.get_selected_text(),
+                };
+                if let Some(text) = text {
+                    let _ = self.shell_provider.set_clipboard_text(text);
+                }
+                None
+            }
+            DomEventData::Cut(_) => input
+                .filter(|input| input.editor.selected_text().is_some())
+                .map(|input| input.before_input_event(BlitzInputType::DeleteByCut, None, false)),
+            DomEventData::Paste(data) if !default_prevented => input.and_then(|input| {
+                let text = data.clipboard_data().get_data("text/plain")?;
+                Some(input.before_input_event(
+                    BlitzInputType::InsertFromPaste,
+                    Some(SmolStr::from(text)),
+                    false,
+                ))
+            }),
+            _ => None,
+        };
+        if let Some(before_input) = before_input {
+            self.queue_ua_event(
+                event.target,
+                DomEventData::BeforeInput(before_input),
+                event.timestamp,
+            );
+        }
+    }
+
     pub(crate) fn apply_generated_text_input_event(
         &mut self,
         node_id: NodeId,
@@ -404,6 +527,9 @@ impl BaseDocument {
             .expect("apply_generated_text_input_event called on a node that is not a text input");
 
         match event {
+            GeneratedTextInputEvent::BeforeInput(before_input) => {
+                self.queue_ua_event(node_id, DomEventData::BeforeInput(before_input), timestamp);
+            }
             GeneratedTextInputEvent::Input => {
                 let value = input_data.editor.raw_text().to_string();
                 self.update_directionality(node_id);
@@ -418,13 +544,7 @@ impl BaseDocument {
                 self.shell_provider.request_redraw();
             }
             GeneratedTextInputEvent::Submit => {
-                if let Some(value) = input_data.commit_change() {
-                    self.queue_ua_event(
-                        node_id,
-                        DomEventData::Change(BlitzInputEvent { value }),
-                        timestamp,
-                    );
-                }
+                self.commit_focused_input_change(node_id, timestamp);
                 implicit_form_submission(self, node_id, timestamp);
             }
         }
