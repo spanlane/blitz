@@ -1375,8 +1375,9 @@ mod tests {
 
     #[test]
     fn is_click_focusable_handles_negative_tabindex_and_disabled_guards() {
-        use super::{Attribute, ElementData, LocalName, QualName, ns};
+        use super::{Attribute, ElementData, LocalName, QualName};
         use crate::qual_name;
+        use markup5ever::ns;
 
         let attr = |name: QualName, value: &str| Attribute {
             name,

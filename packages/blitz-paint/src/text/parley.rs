@@ -1122,6 +1122,7 @@ mod tests {
             TextPaintOptions {
                 scale: 1.0,
                 brush_override: None,
+                hint: true,
             },
             div_id,
             &mut ctx,
@@ -1204,6 +1205,7 @@ mod tests {
             TextPaintOptions {
                 scale: 1.0,
                 brush_override: None,
+                hint: true,
             },
             div_id,
             &mut ctx,

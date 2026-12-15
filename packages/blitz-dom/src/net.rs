@@ -875,7 +875,8 @@ mod tests {
     fn dropped_handler_emits_error_response() {
         let (tx, rx) = std::sync::mpsc::channel();
         let shell = Arc::new(blitz_traits::shell::DummyShellProvider);
-        let handler = ResourceHandler::new(tx, 0, None, shell, ());
+        let url = Url::parse("https://example.com/resource").unwrap();
+        let handler = ResourceHandler::new(tx, 0, None, url, shell, ());
         let req_id = handler.request_id();
         drop(handler);
 
@@ -893,7 +894,8 @@ mod tests {
     fn responded_handler_does_not_emit_on_drop() {
         let (tx, rx) = std::sync::mpsc::channel();
         let shell = Arc::new(blitz_traits::shell::DummyShellProvider);
-        let handler = ResourceHandler::new(tx, 0, None, shell, ());
+        let url = Url::parse("https://example.com/resource").unwrap();
+        let handler = ResourceHandler::new(tx, 0, None, url, shell, ());
         let req_id = handler.request_id();
         handler.respond("test".into(), Ok(Resource::None));
         drop(handler);

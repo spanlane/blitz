@@ -1872,13 +1872,13 @@ impl BaseDocument {
             Resource::Image(_kind, width, height, image_data) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
-                self.apply_loaded_image(&res.request_url, res.resolved_url.as_deref(), image);
+                self.apply_loaded_image(&res.request_url, image);
             }
             #[cfg(feature = "svg")]
             Resource::Svg(_kind, svg) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Svg(svg);
-                self.apply_loaded_image(&res.request_url, res.resolved_url.as_deref(), image);
+                self.apply_loaded_image(&res.request_url, image);
             }
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {
@@ -1937,13 +1937,8 @@ impl BaseDocument {
 
     /// Cache a loaded image and apply it to all nodes waiting on it
     /// (`<img>` elements, `background-image` layers and `mask-image` layers).
-    fn apply_loaded_image(
-        &mut self,
-        request_url: &str,
-        resolved_url: Option<&str>,
-        image: ImageData,
-    ) {
-        // Get all nodes waiting for this image (keyed by the pre-redirect request URL)
+    fn apply_loaded_image(&mut self, request_url: &str, image: ImageData) {
+        // Get all nodes waiting for this image
         let waiting_nodes = self.pending_images.remove(request_url).unwrap_or_default();
 
         #[cfg(feature = "tracing")]
@@ -1952,16 +1947,9 @@ impl BaseDocument {
             waiting_nodes.len()
         );
 
-        // Cache the image under the requested URL and, if redirected, under the final
-        // resolved URL as well so direct hits reuse the decoded image.
+        // Cache the image
         self.image_cache
             .insert(request_url.to_string(), image.clone());
-        if let Some(final_url) = resolved_url
-            && final_url != request_url
-        {
-            self.image_cache
-                .insert(final_url.to_string(), image.clone());
-        }
 
         // Apply to all waiting nodes
         for (node_id, image_type) in waiting_nodes {
@@ -6773,8 +6761,8 @@ mod redirected_image_tests {
             "decoded image must be cached under original request_url"
         );
         assert!(
-            doc.image_cache.contains_key(FINAL_URL),
-            "decoded image must also be cached under final redirected url"
+            !doc.image_cache.contains_key(FINAL_URL),
+            "decoded image must only be cached under original request_url (#1930)"
         );
         assert!(
             matches!(
@@ -6813,7 +6801,7 @@ mod redirected_image_tests {
         doc.load_resource(ResourceLoadResponse {
             request_id: 0,
             node_id: None,
-            request_url: Some(REQUEST_URL.to_string()),
+            request_url: REQUEST_URL.to_string(),
             resolved_url: Some(FINAL_URL.to_string()),
             result: Ok(Resource::Image(
                 ImageType::Image,
@@ -6825,7 +6813,7 @@ mod redirected_image_tests {
 
         assert!(doc.pending_images.is_empty());
         assert!(doc.image_cache.contains_key(REQUEST_URL));
-        assert!(doc.image_cache.contains_key(FINAL_URL));
+        assert!(!doc.image_cache.contains_key(FINAL_URL));
         assert!(matches!(
             doc.get_node(img)
                 .unwrap()
