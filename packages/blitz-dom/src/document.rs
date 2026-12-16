@@ -2180,11 +2180,12 @@ impl BaseDocument {
             viewport.window_size.0 as f32 / scale,
             viewport.window_size.1 as f32 / scale,
         );
-        if x < 0.0 || y < 0.0 || x > viewport_width || y > viewport_height {
+        if !(0.0..=viewport_width).contains(&x) || !(0.0..=viewport_height).contains(&y) {
             return None;
         }
 
-        let Some(hit) = self.hit(x, y) else {
+        let scroll = self.viewport_scroll();
+        let Some(hit) = self.hit(x + scroll.x as f32, y + scroll.y as f32) else {
             // The point is within the viewport but over no box: the root element
             // (which covers the viewport in an HTML document) is the hit target
             return self.try_root_element().map(|root| root.id);
@@ -5836,6 +5837,190 @@ mod geometry_viewport_scroll_tests {
                 height: 30.0
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod element_from_point_tests {
+    use super::*;
+    use crate::{Attribute, Point, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+
+    fn make_scrollable_doc() -> (BaseDocument, NodeId, NodeId) {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html"), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body"),
+            vec![style("margin: 0; width: 2000px; height: 2000px;")],
+        );
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        (doc, html, body)
+    }
+
+    fn create_styled_div(doc: &mut BaseDocument, style: &str) -> NodeId {
+        let full_style = if style.contains("display:") {
+            style.to_string()
+        } else {
+            format!("display: block; {style}")
+        };
+        let mut mutator = doc.mutate();
+        mutator.create_element(
+            qual_name!("div"),
+            vec![Attribute {
+                name: qual_name!("style"),
+                value: full_style,
+            }],
+        )
+    }
+
+    #[test]
+    fn test_element_from_point_normal_flow_with_xy_viewport_scroll() {
+        let (mut doc, _html, body) = make_scrollable_doc();
+        let target = create_styled_div(
+            &mut doc,
+            "margin-left: 350px; margin-top: 900px; width: 120px; height: 60px;",
+        );
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(body, &[target]);
+        }
+        doc.resolve_at_frame_time();
+
+        doc.set_viewport_scroll(Point { x: 250.0, y: 800.0 });
+        let rect = doc.bounding_client_rect(target).unwrap();
+        assert_eq!(rect.x, 100.0);
+        assert_eq!(rect.y, 100.0);
+
+        assert_eq!(doc.element_from_point(160.0, 130.0), Some(target));
+        assert_ne!(doc.element_from_point(50.0, 50.0), Some(target));
+    }
+
+    #[test]
+    fn test_element_from_point_fixed_root_and_hoisted_z_index_under_viewport_scroll() {
+        let (mut doc, _html, body) = make_scrollable_doc();
+        let underlay = create_styled_div(&mut doc, "width: 1500px; height: 1500px;");
+        let fixed_root = create_styled_div(
+            &mut doc,
+            "position: fixed; left: 30px; top: 20px; width: 100px; height: 50px;",
+        );
+        let fixed_hoisted = create_styled_div(
+            &mut doc,
+            "position: fixed; left: 200px; top: 40px; width: 100px; height: 50px; z-index: 50;",
+        );
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(body, &[underlay, fixed_root, fixed_hoisted]);
+        }
+        doc.resolve_at_frame_time();
+
+        assert_eq!(doc.element_from_point(80.0, 45.0), Some(fixed_root));
+        assert_eq!(doc.element_from_point(250.0, 65.0), Some(fixed_hoisted));
+
+        doc.set_viewport_scroll(Point { x: 120.0, y: 500.0 });
+        assert_eq!(doc.element_from_point(80.0, 45.0), Some(fixed_root));
+        assert_eq!(doc.element_from_point(250.0, 65.0), Some(fixed_hoisted));
+    }
+
+    #[test]
+    fn test_element_from_point_nested_scroll_container_with_viewport_scroll() {
+        let (mut doc, _html, body) = make_scrollable_doc();
+        let scroller = create_styled_div(
+            &mut doc,
+            "margin-left: 300px; margin-top: 700px; width: 200px; height: 200px; overflow: auto;",
+        );
+        let spacer = create_styled_div(&mut doc, "width: 600px; height: 400px;");
+        let child = create_styled_div(&mut doc, "margin-left: 250px; width: 80px; height: 50px;");
+        let trailing_spacer = create_styled_div(&mut doc, "width: 600px; height: 200px;");
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(scroller, &[spacer, child, trailing_spacer]);
+            mutator.append_children(body, &[scroller]);
+        }
+        doc.resolve_at_frame_time();
+
+        doc.scroll_node_by(scroller, -200.0, -350.0);
+        let scroller_offset = *doc.get_node(scroller).unwrap().scroll_offset();
+        assert_eq!(scroller_offset, Point { x: 200.0, y: 350.0 });
+
+        doc.set_viewport_scroll(Point { x: 250.0, y: 650.0 });
+        let rect = doc.bounding_client_rect(child).unwrap();
+        assert_eq!(rect.x, 100.0);
+        assert_eq!(rect.y, 100.0);
+
+        assert_eq!(doc.element_from_point(140.0, 125.0), Some(child));
+    }
+
+    #[test]
+    fn test_elements_from_point_returns_scrolled_target_and_ancestors() {
+        let (mut doc, html, body) = make_scrollable_doc();
+        let outer = create_styled_div(
+            &mut doc,
+            "margin-left: 200px; margin-top: 900px; width: 300px; height: 200px;",
+        );
+        let inner = create_styled_div(
+            &mut doc,
+            "margin-left: 20px; margin-top: 30px; width: 100px; height: 60px;",
+        );
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(outer, &[inner]);
+            mutator.append_children(body, &[outer]);
+        }
+        doc.resolve_at_frame_time();
+
+        doc.set_viewport_scroll(Point { x: 150.0, y: 850.0 });
+        assert_eq!(
+            doc.elements_from_point(120.0, 110.0),
+            vec![inner, outer, body, html]
+        );
+    }
+
+    #[test]
+    fn test_element_from_point_boundary_and_non_finite_inputs() {
+        let (mut doc, _html, body) = make_scrollable_doc();
+        let origin_box = create_styled_div(&mut doc, "width: 100px; height: 100px;");
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(body, &[origin_box]);
+        }
+        doc.resolve_at_frame_time();
+
+        for (x, y) in [
+            (-1.0, 10.0),
+            (10.0, -1.0),
+            (801.0, 10.0),
+            (10.0, 601.0),
+            (f32::NAN, 10.0),
+            (10.0, f32::NAN),
+            (f32::INFINITY, 10.0),
+            (10.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 10.0),
+            (10.0, f32::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                doc.element_from_point(x, y),
+                None,
+                "Expected None for out-of-bounds/non-finite point ({x}, {y})"
+            );
+        }
+
+        assert_eq!(doc.element_from_point(-0.0, -0.0), Some(origin_box));
+
+        doc.set_viewport_scroll(Point { x: 50.0, y: 50.0 });
+        assert_eq!(doc.element_from_point(-0.0, -0.0), Some(origin_box));
+        assert_eq!(doc.element_from_point(f32::NAN, 0.0), None);
     }
 }
 
