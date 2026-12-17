@@ -1153,6 +1153,10 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                 doc.nodes[node_id]
                     .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 doc.clear_node_layout_state(node_id);
+                #[cfg(feature = "accessibility")]
+                if doc.accessibility.tracking {
+                    doc.note_accessibility_style_change(node_id);
+                }
                 iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
                     find_inline_layout_embedded_boxes_recursive(
                         doc,
@@ -1174,6 +1178,10 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                 doc.nodes[node_id]
                     .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 doc.clear_node_layout_state(node_id);
+                #[cfg(feature = "accessibility")]
+                if doc.accessibility.tracking {
+                    doc.note_accessibility_style_change(node_id);
+                }
                 iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
                     find_inline_layout_embedded_boxes_recursive(
                         doc,

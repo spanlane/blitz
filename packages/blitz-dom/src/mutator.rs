@@ -266,6 +266,7 @@ impl DocumentMutator<'_> {
             }
 
             self.maybe_record_node(parent_id);
+            self.doc.mark_accessibility_node(node_id);
         }
     }
 
@@ -293,6 +294,7 @@ impl DocumentMutator<'_> {
                     self.doc.nodes[parent_id].insert_damage(ALL_DAMAGE);
                     self.doc.update_ancestor_auto_directionality(parent_id);
                 }
+                self.doc.mark_accessibility_node(node_id);
                 Ok(())
             }
             None => Err(AppendTextErr::NotTextNode),
@@ -319,6 +321,12 @@ impl DocumentMutator<'_> {
     }
 
     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
+        if self.set_attribute_inner(node_id, name, value) {
+            self.doc.mark_accessibility_attribute_change(node_id);
+        }
+    }
+
+    fn set_attribute_inner(&mut self, node_id: NodeId, name: QualName, value: &str) -> bool {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc
@@ -343,7 +351,7 @@ impl DocumentMutator<'_> {
         let node = &mut self.doc.nodes[node_id];
 
         let NodeData::Element(ref mut element) = node.data else {
-            return;
+            return false;
         };
 
         self.mutations_occurred |= node_is_in_document;
@@ -411,7 +419,7 @@ impl DocumentMutator<'_> {
 
         if name.expanded() == nsname!("media") && matches!(tag.as_ref(), "style" | "link") {
             self.doc.update_stylesheet_media(node_id, value);
-            return;
+            return true;
         }
 
         if name.expanded() == nsname!("id") {
@@ -445,7 +453,7 @@ impl DocumentMutator<'_> {
             if is_form_value_attr {
                 self.doc.update_directionality(node_id);
             }
-            return;
+            return true;
         }
 
         if is_dir_attr {
@@ -454,7 +462,7 @@ impl DocumentMutator<'_> {
             if let Some(parent_id) = parent_id {
                 self.doc.update_ancestor_auto_directionality(parent_id);
             }
-            return;
+            return true;
         }
 
         if is_input_type_attr {
@@ -462,13 +470,13 @@ impl DocumentMutator<'_> {
             if node_is_in_document && self.doc.focus_node_id == Some(node_id) {
                 self.doc.resync_focused_element_focus_ring();
             }
-            return;
+            return true;
         }
 
         if name.expanded() == nsname!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
-            return;
+            return true;
         }
 
         if *attr == local_name!("disabled") {
@@ -488,7 +496,7 @@ impl DocumentMutator<'_> {
             {
                 self.doc.clear_keyboard_active_node();
             }
-            return;
+            return true;
         }
 
         // If node if not in the document, then don't apply any special behaviours
@@ -500,13 +508,13 @@ impl DocumentMutator<'_> {
             {
                 set_input_checked_state(element, value.to_string());
             }
-            return;
+            return true;
         }
 
         // Custom widgets replace the element's built-in tag-specific behaviour
         #[cfg(feature = "custom-widget")]
         if element.custom_widget_data().is_some() {
-            return;
+            return true;
         }
 
         if (tag, attr) == tag_and_attr!("input", "checked") {
@@ -537,9 +545,16 @@ impl DocumentMutator<'_> {
         {
             self.doc.resync_focused_element_focus_ring();
         }
+        true
     }
 
     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+        if self.clear_attribute_inner(node_id, name) {
+            self.doc.mark_accessibility_attribute_change(node_id);
+        }
+    }
+
+    fn clear_attribute_inner(&mut self, node_id: NodeId, name: QualName) -> bool {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc
@@ -561,13 +576,13 @@ impl DocumentMutator<'_> {
         let node = &mut self.doc.nodes[node_id];
 
         let Some(element) = node.element_data_mut() else {
-            return;
+            return false;
         };
 
         let removed_attr = element.attrs.remove(&name);
         let had_attr = removed_attr.is_some();
         if !had_attr {
-            return;
+            return false;
         }
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
@@ -654,12 +669,12 @@ impl DocumentMutator<'_> {
 
         if name.expanded() == nsname!("media") && matches!(tag.as_ref(), "style" | "link") {
             self.doc.update_stylesheet_media(node_id, "");
-            return;
+            return true;
         }
 
         if *attr == local_name!("disabled") && element.can_be_disabled() {
             node.enable();
-            return;
+            return true;
         }
 
         if name.expanded() == nsname!("style") {
@@ -696,6 +711,7 @@ impl DocumentMutator<'_> {
         } else if is_input_type_or_form_value_attr {
             self.doc.update_directionality(node_id);
         }
+        true
     }
 
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
@@ -764,6 +780,7 @@ impl DocumentMutator<'_> {
                 );
             }
             self.maybe_record_node(parent_id);
+            self.doc.mark_accessibility_node(parent_id);
             self.doc.update_ancestor_auto_directionality(parent_id);
             self.doc.update_directionality(node_id);
         }
@@ -806,6 +823,7 @@ impl DocumentMutator<'_> {
             }
 
             self.maybe_record_node(parent_id);
+            self.doc.mark_accessibility_node(parent_id);
             self.doc.update_ancestor_auto_directionality(parent_id);
         }
 
@@ -823,10 +841,11 @@ impl DocumentMutator<'_> {
         }
         let parent = &mut self.doc.nodes[node_id];
         let children = mem::take(&mut parent.children);
-        if !children.is_empty() {
+        let had_children = !children.is_empty();
+        if had_children {
             parent.insert_damage(ALL_DAMAGE);
         }
-        self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
+        self.mutations_occurred |= parent_is_in_doc && had_children;
 
         if parent_is_in_doc {
             self.restyle_for_child_list_change(node_id, Range::from(0..0));
@@ -846,6 +865,9 @@ impl DocumentMutator<'_> {
             }
         }
         self.maybe_record_node(node_id);
+        if parent_is_in_doc && had_children {
+            self.doc.mark_accessibility_node(node_id);
+        }
         self.doc.update_ancestor_auto_directionality(node_id);
     }
 
@@ -1070,9 +1092,16 @@ impl DocumentMutator<'_> {
                 );
             }
 
+            self.doc.mark_accessibility_node(old_parent_id);
             self.maybe_record_node(old_parent_id);
         }
 
+        if new_parent_is_in_document {
+            self.doc.mark_accessibility_node(parent_id);
+            for &child_id in child_ids {
+                self.doc.mark_accessibility_subtree(child_id);
+            }
+        }
         let new_parent = &mut self.doc.nodes[parent_id];
         new_parent.insert_damage(ALL_DAMAGE);
         let index = insert_children_fn(new_parent, child_ids);
@@ -1182,6 +1211,9 @@ impl DocumentMutator<'_> {
     }
 
     pub fn reparent_children(&mut self, old_parent_id: NodeId, new_parent_id: NodeId) {
+        if self.doc.nodes[old_parent_id].flags.is_in_document() {
+            self.doc.mark_accessibility_node(old_parent_id);
+        }
         let child_ids = std::mem::take(&mut self.doc.nodes[old_parent_id].children);
         self.maybe_record_node(old_parent_id);
         self.append_children(new_parent_id, &child_ids);

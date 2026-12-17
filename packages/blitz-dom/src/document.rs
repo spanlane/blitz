@@ -281,6 +281,49 @@ pub(crate) struct ResizeObserverEntry {
     pub(crate) count: u32,
     pub(crate) last_size: Option<BlitzResizeEvent>,
 }
+
+/// The nodes whose accessibility nodes changed since the accessibility tree was last pushed
+#[cfg(feature = "accessibility")]
+#[derive(Default)]
+pub(crate) struct AccessibilityChanges {
+    /// Whether changes are being recorded. Off until a full tree is built.
+    pub(crate) tracking: bool,
+    /// Nodes to resend
+    pub(crate) nodes: HashSet<NodeId>,
+    /// Nodes to resend along with all of their descendants
+    pub(crate) subtrees: HashSet<NodeId>,
+    /// Elements that were hidden by their own style when last seen
+    pub(crate) hidden: HashSet<NodeId>,
+    /// Elements that were pruned (unsemantic non-atomic inline wrappers) when last seen
+    pub(crate) pruned: HashSet<NodeId>,
+    /// Nodes with `aria-labelledby` or `aria-describedby`, whose labels depend on other nodes
+    pub(crate) relations: HashSet<NodeId>,
+    /// Fixed elements anchored to the viewport root, whose transform compensates viewport scroll
+    pub(crate) viewport_anchored: HashSet<NodeId>,
+    /// Nodes (including anonymous boxes) whose layout changed
+    pub(crate) layout: HashSet<NodeId>,
+    /// Nodes whose scroll offset changed
+    pub(crate) scrolled: HashSet<NodeId>,
+    /// The viewport scale and scroll offset when last sent
+    pub(crate) viewport: Option<(f64, f64, f64)>,
+}
+
+#[cfg(feature = "accessibility")]
+impl AccessibilityChanges {
+    pub(crate) fn clear(&mut self) {
+        self.tracking = false;
+        self.nodes.clear();
+        self.subtrees.clear();
+        self.hidden.clear();
+        self.pruned.clear();
+        self.relations.clear();
+        self.viewport_anchored.clear();
+        self.layout.clear();
+        self.scrolled.clear();
+        self.viewport = None;
+    }
+}
+
 pub struct BaseDocument {
     /// ID of the document
     id: usize,
@@ -449,6 +492,9 @@ pub struct BaseDocument {
     pub(crate) iframe_loads: HashMap<NodeId, crate::iframe::IframeLoad>,
     /// Whether the DOM or focus changed since the accessibility tree was last pushed
     pub(crate) has_changes: bool,
+    /// Which nodes changed since the accessibility tree was last pushed
+    #[cfg(feature = "accessibility")]
+    pub(crate) accessibility: AccessibilityChanges,
     /// Set of changed nodes for updating the accessibility tree
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
 
@@ -655,6 +701,8 @@ impl BaseDocument {
             pending_resource_deallocations: Vec::new(),
 
             has_changes: false,
+            #[cfg(feature = "accessibility")]
+            accessibility: AccessibilityChanges::default(),
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
@@ -864,8 +912,7 @@ impl BaseDocument {
 
         #[cfg(feature = "tracing")]
         tracing::info!("Fetching image {url}");
-        self.pending_images
-            .insert(request_url, vec![waiting]);
+        self.pending_images.insert(request_url, vec![waiting]);
         let mut request = self.build_request(url.clone());
         request.headers.insert(
             http::header::ACCEPT,
@@ -1496,7 +1543,106 @@ impl BaseDocument {
     /// Mark the accessibility tree as up to date
     pub fn clear_changes(&mut self) {
         self.has_changes = false;
+        #[cfg(feature = "accessibility")]
+        {
+            self.accessibility.nodes.clear();
+            self.accessibility.subtrees.clear();
+            self.accessibility.layout.clear();
+            self.accessibility.scrolled.clear();
+        }
     }
+
+    /// Whether the nodes that change are being recorded for incremental accessibility
+    /// tree updates. This starts when the full tree is built, and while it is off the
+    /// next tree sent must be a full one.
+    #[cfg(feature = "accessibility")]
+    pub fn is_tracking_accessibility_changes(&self) -> bool {
+        self.accessibility.tracking
+    }
+
+    /// Stop recording which nodes change (e.g. because no assistive technology is
+    /// connected), so that changes cost nothing until the full tree is built again.
+    #[cfg(feature = "accessibility")]
+    pub fn stop_accessibility_tracking(&mut self) {
+        self.accessibility.clear();
+    }
+
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn mark_accessibility_node(&mut self, node_id: NodeId) {
+        if self.accessibility.tracking {
+            let kept = self.accessibility_kept_ancestor_or_self(node_id);
+            self.accessibility.nodes.insert(kept);
+        }
+    }
+
+    #[cfg(not(feature = "accessibility"))]
+    pub(crate) fn mark_accessibility_node(&mut self, _node_id: NodeId) {}
+
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn mark_accessibility_subtree(&mut self, node_id: NodeId) {
+        if self.accessibility.tracking {
+            self.accessibility.subtrees.insert(node_id);
+        }
+    }
+
+    #[cfg(not(feature = "accessibility"))]
+    pub(crate) fn mark_accessibility_subtree(&mut self, _node_id: NodeId) {}
+
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn mark_accessibility_layout(&mut self, node_id: NodeId) {
+        if self.accessibility.tracking {
+            self.accessibility.layout.insert(node_id);
+            self.has_changes = true;
+        }
+    }
+
+    #[cfg(not(feature = "accessibility"))]
+    pub(crate) fn mark_accessibility_layout(&mut self, _node_id: NodeId) {}
+
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn mark_accessibility_scrolled(&mut self, node_id: NodeId) {
+        if self.accessibility.tracking {
+            self.accessibility.scrolled.insert(node_id);
+            self.has_changes = true;
+        }
+    }
+
+    #[cfg(not(feature = "accessibility"))]
+    pub(crate) fn mark_accessibility_scrolled(&mut self, _node_id: NodeId) {}
+
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn mark_accessibility_attribute_change(&mut self, node_id: NodeId) {
+        if !self.accessibility.tracking {
+            return;
+        }
+        self.note_accessibility_style_change(node_id);
+        if !self.accessibility.pruned.contains(&node_id)
+            && !self.is_unsemantic_inline_generic(&self.nodes[node_id])
+        {
+            self.accessibility.nodes.insert(node_id);
+        }
+    }
+
+    #[cfg(not(feature = "accessibility"))]
+    pub(crate) fn mark_accessibility_attribute_change(&mut self, _node_id: NodeId) {}
+
+    #[cfg(feature = "accessibility")]
+    fn mark_accessibility_focus_change(&mut self, node_id: NodeId) {
+        if self.accessibility.tracking {
+            self.note_accessibility_style_change(node_id);
+        }
+    }
+
+    #[cfg(not(feature = "accessibility"))]
+    fn mark_accessibility_focus_change(&mut self, _node_id: NodeId) {}
+
+    #[cfg(feature = "accessibility")]
+    fn mark_accessibility_viewport_change(&mut self) {
+        self.has_changes |= self.accessibility.tracking;
+    }
+
+    #[cfg(not(feature = "accessibility"))]
+    fn mark_accessibility_viewport_change(&mut self) {}
 
     pub fn create_text_node(&mut self, text: &str) -> NodeId {
         let content = text.to_string();
@@ -2561,6 +2707,7 @@ impl BaseDocument {
             self.last_focus_options = FocusOptions::default();
             self.reset_caret_blink();
             self.focused_input_committed_value = None;
+            self.mark_accessibility_focus_change(id);
             self.has_changes = true;
             self.shell_provider.request_redraw();
 
@@ -2751,6 +2898,10 @@ impl BaseDocument {
         if !options.prevent_scroll && source != FocusSource::Pointer {
             self.scroll_into_view_for_focus(focus_node_id);
         }
+        if let Some(old_id) = old_focus_node_id {
+            self.mark_accessibility_focus_change(old_id);
+        }
+        self.mark_accessibility_focus_change(focus_node_id);
         self.has_changes = true;
 
         // The focus is styled (:focus, :focus-visible, :focus-within), so
@@ -3276,6 +3427,7 @@ impl BaseDocument {
     pub fn set_viewport(&mut self, viewport: Viewport) {
         let changes = DeviceChanges::from_viewports(&self.viewport, &viewport);
         self.viewport = viewport;
+        self.mark_accessibility_viewport_change();
         self.queue_device_changes(changes);
     }
 
@@ -3644,6 +3796,7 @@ impl BaseDocument {
 
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
         self.nodes.set_viewport_scroll(scroll);
+        self.mark_accessibility_viewport_change();
     }
 
     /// Find the node targeted by a URL fragment (the `#...` part of a URL).
@@ -5506,21 +5659,15 @@ mod animation_tests {
         assert!(!doc.has_pending_events());
 
         // Transient style probe: resize to 120px, resolve_at_frame_time, restore 40px.
-        doc.mutate().set_attribute(
-            box_id,
-            qual_name!("style"),
-            "width: 100px; height: 120px;",
-        );
+        doc.mutate()
+            .set_attribute(box_id, qual_name!("style"), "width: 100px; height: 120px;");
         doc.resolve_at_frame_time();
         assert!(
             !doc.has_pending_events(),
             "transient resolve_at_frame_time probe must not queue ResizeObserver events"
         );
-        doc.mutate().set_attribute(
-            box_id,
-            qual_name!("style"),
-            "width: 100px; height: 40px;",
-        );
+        doc.mutate()
+            .set_attribute(box_id, qual_name!("style"), "width: 100px; height: 40px;");
         doc.resolve_at_frame_time();
         doc.resolve_frame(Timestamp::from_duration(std::time::Duration::from_millis(
             16,
@@ -6583,9 +6730,12 @@ mod focus_visible_tests {
 
         let collector = Collector::default();
         let mut driver = EventDriver::new(&mut doc, collector.clone());
-        driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::KeyDown(
-            keydown(Key::Named(NamedKey::Escape), Modifiers::empty()),
-        )));
+        driver.handle_ui_event(UiEvent::untimed(
+            blitz_traits::events::UiEventData::KeyDown(keydown(
+                Key::Named(NamedKey::Escape),
+                Modifiers::empty(),
+            )),
+        ));
 
         assert_eq!(doc.get_keyboard_active_node_id(), None);
         assert_eq!(doc.get_focussed_node_id(), Some(input));
@@ -6795,10 +6945,8 @@ mod user_select_tests {
             mutator.append_children(span, &[text]);
             mutator.append_children(button, &[span]);
             if let Some(style) = wrapper_style {
-                let wrapper = mutator.create_element(
-                    qual_name!("div", html),
-                    vec![style_attr(style)],
-                );
+                let wrapper =
+                    mutator.create_element(qual_name!("div", html), vec![style_attr(style)]);
                 mutator.append_children(wrapper, &[button]);
                 mutator.append_children(body, &[wrapper]);
             } else {
@@ -6932,7 +7080,10 @@ mod redirected_image_tests {
         });
         let (mut doc, img) = create_img_doc(net.clone());
 
-        assert_eq!(net.requested_urls.lock().unwrap().as_slice(), &[REQUEST_URL]);
+        assert_eq!(
+            net.requested_urls.lock().unwrap().as_slice(),
+            &[REQUEST_URL]
+        );
         assert!(doc.pending_images.contains_key(REQUEST_URL));
 
         doc.handle_messages();
@@ -6980,7 +7131,10 @@ mod redirected_image_tests {
         });
         let (mut doc, img) = create_img_doc(net.clone());
 
-        assert_eq!(net.requested_urls.lock().unwrap().as_slice(), &[REQUEST_URL]);
+        assert_eq!(
+            net.requested_urls.lock().unwrap().as_slice(),
+            &[REQUEST_URL]
+        );
         assert!(doc.pending_images.contains_key(REQUEST_URL));
 
         doc.load_resource(ResourceLoadResponse {
@@ -7025,7 +7179,10 @@ mod redirected_image_tests {
         });
         let (mut doc, img) = create_img_doc(net.clone());
 
-        assert_eq!(net.requested_urls.lock().unwrap().as_slice(), &[REQUEST_URL]);
+        assert_eq!(
+            net.requested_urls.lock().unwrap().as_slice(),
+            &[REQUEST_URL]
+        );
         assert!(doc.pending_images.contains_key(REQUEST_URL));
 
         doc.handle_messages();

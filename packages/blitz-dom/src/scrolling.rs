@@ -208,6 +208,7 @@ impl BaseDocument {
         if clamped != current {
             *self.nodes[node_id].scroll_offset_mut() = clamped;
             self.nodes.bump_geometry_generation();
+            self.mark_accessibility_scrolled(node_id);
             self.queue_scroll_event(ScrollTarget::Node(node_id), self.frame_time());
         }
     }
@@ -218,6 +219,7 @@ impl BaseDocument {
         {
             layout.scroll_offset = Point::ZERO;
             self.nodes.bump_geometry_generation();
+            self.mark_accessibility_scrolled(node_id);
         }
         if let ScrollAnimationState::ScrollTo(state) = &self.scroll_animation
             && state.target == ScrollTarget::Node(node_id)
@@ -481,6 +483,7 @@ impl BaseDocument {
                 }
 
                 self.nodes.bump_geometry_generation();
+                self.mark_accessibility_scrolled(node_id);
                 self.queue_scroll_event(ScrollTarget::Node(node_id), timestamp);
 
                 self.show_scrollbars(node_id);

@@ -334,12 +334,8 @@ impl<Rend: WindowRenderer> View<Rend> {
             .map(|at| self.clock_origin + at.since_origin());
         drop(inner);
         let now = Instant::now();
-        let delay_deadline = compute_wakeup_deadline(
-            self.is_visible,
-            self.renderer.is_active(),
-            delay,
-            now,
-        );
+        let delay_deadline =
+            compute_wakeup_deadline(self.is_visible, self.renderer.is_active(), delay, now);
         let next = match (delay_deadline, at_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -515,7 +511,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         // DOM, styles, layout and focus.
         if !is_blocked && inner.has_changes() {
             #[cfg(feature = "accessibility")]
-            self.accessibility.update_tree(&inner);
+            self.accessibility.update_tree(&mut inner);
             inner.clear_changes();
         }
 
@@ -612,8 +608,15 @@ impl<Rend: WindowRenderer> View<Rend> {
 
     #[cfg(feature = "accessibility")]
     pub fn build_accessibility_tree(&mut self) {
-        let inner = self.doc.inner();
-        self.accessibility.update_tree(&inner);
+        let mut inner = self.doc.inner_mut();
+        self.accessibility.invalidate_tree();
+        self.accessibility.update_tree(&mut inner);
+    }
+
+    #[cfg(feature = "accessibility")]
+    pub fn deactivate_accessibility(&mut self) {
+        self.accessibility.invalidate_tree();
+        self.doc.inner_mut().stop_accessibility_tracking();
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1079,7 +1082,10 @@ mod tests {
             t2
         });
         assert_eq!(first, t1);
-        assert_eq!(sampled, 0, "latched timestamp must avoid a second clock sample");
+        assert_eq!(
+            sampled, 0,
+            "latched timestamp must avoid a second clock sample"
+        );
         assert_eq!(slot, None, "latched timestamp must be consumed once");
 
         let second = take_or_sample_redraw_timestamp(&mut slot, || {
@@ -1087,6 +1093,9 @@ mod tests {
             t2
         });
         assert_eq!(second, t2);
-        assert_eq!(sampled, 1, "subsequent redraw without latch must sample fresh time");
+        assert_eq!(
+            sampled, 1,
+            "subsequent redraw without latch must sample fresh time"
+        );
     }
 }

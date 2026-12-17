@@ -214,6 +214,10 @@ impl BaseDocument {
         let Some(node) = self.nodes.get_mut(node_id) else {
             return;
         };
+        node.flags.reset_construction_flags();
+        if let Some(el) = node.element_data_mut() {
+            el.take_inline_layout();
+        }
         let old_layout_children = node.layout_children.borrow_mut().take();
         let old_anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
 
@@ -818,7 +822,15 @@ impl LayoutPartialTree for LayoutPassState<'_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        *self.node_from_id_mut(node_id).unrounded_layout_mut() = *layout;
+        let unrounded_layout = self.node_from_id_mut(node_id).unrounded_layout_mut();
+        let moved = unrounded_layout.location != layout.location
+            || unrounded_layout.size != layout.size
+            || unrounded_layout.border != layout.border
+            || unrounded_layout.padding != layout.padding;
+        *unrounded_layout = *layout;
+        if moved {
+            self.mark_accessibility_layout(dom_node_id(node_id));
+        }
     }
 
     fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
