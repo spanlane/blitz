@@ -1436,7 +1436,9 @@ mod tests {
             );
             let td1 = mutator.create_element(
                 qual_name!("td", html),
-                vec![style_attr("display: block; padding: 0; width: 40px; height: 32px;")],
+                vec![style_attr(
+                    "display: block; padding: 0; width: 40px; height: 32px;",
+                )],
             );
             let tr2 = mutator.create_element(
                 qual_name!("tr", html),
@@ -1444,7 +1446,9 @@ mod tests {
             );
             let td2 = mutator.create_element(
                 qual_name!("td", html),
-                vec![style_attr("display: block; padding: 0; width: 40px; height: 36px;")],
+                vec![style_attr(
+                    "display: block; padding: 0; width: 40px; height: 36px;",
+                )],
             );
             mutator.append_children(tr1, &[td1]);
             mutator.append_children(tr2, &[td2]);
@@ -1691,8 +1695,12 @@ mod tests {
             caption_layout
         );
         assert_eq!(caption_layout.size.height, 24.0);
-        assert!(td_row1_layout.location.y >= td_head_layout.location.y + td_head_layout.size.height);
-        assert!(td_row2_layout.location.y >= td_row1_layout.location.y + td_row1_layout.size.height);
+        assert!(
+            td_row1_layout.location.y >= td_head_layout.location.y + td_head_layout.size.height
+        );
+        assert!(
+            td_row2_layout.location.y >= td_row1_layout.location.y + td_row1_layout.size.height
+        );
         assert!(
             caption_layout.location.y >= td_row2_layout.location.y + td_row2_layout.size.height,
             "bottom caption must lay out below last row: td_row2={:?}, caption={:?}",

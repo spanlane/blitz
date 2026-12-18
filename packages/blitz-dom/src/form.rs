@@ -120,11 +120,15 @@ impl BaseDocument {
                         .unwrap()
                         .text_input_data_mut()
                         .unwrap();
+                    let previous = input.selection_endpoints();
                     input.set_text(
                         &mut self.font_ctx.lock().unwrap(),
                         &mut self.layout_ctx,
                         &value,
                     );
+                    if input.selection_endpoints() != previous {
+                        self.queue_selectionchange(id, self.frame_time());
+                    }
                     if self.focus_node_id == Some(id) {
                         self.focused_input_committed_value = Some(value);
                     }
@@ -284,8 +288,8 @@ impl BaseDocument {
 
         let navigation_options =
             NavigationOptions::new(parsed_action, Some(enctype.to_string()), self.id())
-                .set_document_resource(post_resource)
-                .set_method(method);
+                .with_document_resource(post_resource)
+                .with_method(method);
 
         self.navigation_provider.navigate_to(navigation_options)
     }
@@ -351,10 +355,12 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
         if datalist_ancestor(doc, node.id)
             || doc.is_form_control_disabled(node.id)
             || element.is_reset_button()
-            || ((element.name.local == local_name!("button") || element.is_button_input())
-                && node.id != submitter_id)
+            || (element.name.local == local_name!("button") && node.id != submitter_id)
             || ((element.is_checkbox_input() || element.is_radio_input())
                 && !element.checkbox_input_checked().unwrap_or(false))
+            || (element.name.local == local_name!("input")
+                && (element_type.is_some_and(|t| t.eq_ignore_ascii_case("button"))
+                    || (element.is_submit_button() && node.id != submitter_id)))
         {
             continue;
         }

@@ -276,8 +276,10 @@ impl BaseDocument {
 
         let children = self.nodes[node_id].layout_children.borrow_mut().take();
         if let Some(children) = children {
-            let is_flex_or_grid =
-                matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid);
+            let is_flex_or_grid = matches!(
+                display.inside(),
+                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
+            );
 
             // Out-of-flow boxes are laid out (and painted) relative to their
             // containing block, as recorded by Taffy's out-of-flow pass in the
@@ -468,7 +470,7 @@ impl Node {
             || box_style.slow_clone_contain().contains(Contain::PAINT)
             || matches!(
                 style.clone_display().inside(),
-                DisplayInside::Flex | DisplayInside::Grid
+                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
             )
             || self.element_data().is_some_and(|e| {
                 e.raster_image_data().is_some()
@@ -616,7 +618,7 @@ mod tests {
         let list = paint_children
             .as_deref()
             .expect("paint_children must be present");
-        assert_eq!(&list[..], &[abs_child, transformed_child]);
+        assert_eq!(list, &[abs_child, transformed_child]);
     }
 
     #[test]
@@ -644,7 +646,7 @@ mod tests {
         let list = paint_children
             .as_deref()
             .expect("paint_children must be present");
-        assert_eq!(&list[..], &[transformed_child, abs_child]);
+        assert_eq!(list, &[transformed_child, abs_child]);
     }
 
     #[test]
@@ -672,7 +674,7 @@ mod tests {
             .as_deref()
             .expect("paint_children must be present");
         // Static child (paint level 0) must sort before absolute child (paint level 2)
-        assert_eq!(&list[..], &[static_child, abs_child]);
+        assert_eq!(list, &[static_child, abs_child]);
     }
 
     #[test]
@@ -728,7 +730,7 @@ mod tests {
             .expect("paint_children must be present");
         // static_normal at level 0 paints first, followed by the level 2 items in their DOM order
         assert_eq!(
-            &list[..],
+            list,
             &[
                 static_normal,
                 opacity_child,
@@ -792,7 +794,7 @@ mod tests {
             .expect("paint_children must be present");
         // Level 0 (static, order 5) paints first, then Level 2 sorted by order (1, 2, 3)
         assert_eq!(
-            &list[..],
+            list,
             &[
                 item_static_order_5,
                 item_order_1,

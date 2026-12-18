@@ -453,9 +453,19 @@ pub(crate) fn create_event_for_dom_event(
         DomEventData::Copy(clipboard)
         | DomEventData::Cut(clipboard)
         | DomEventData::Paste(clipboard) => {
+            if dom_event.is_trusted() {
+                define_value(&event, "composed", JsValue::from(true), context);
+            }
             let data = DataTransferRef::wrap(clipboard.clipboard_data.clone(), context);
             define_value(&event, "clipboardData", data.into(), context);
             set_event_interface(ctx, &event, "ClipboardEvent", context);
+        }
+
+        DomEventData::CompositionStart(composition)
+        | DomEventData::CompositionUpdate(composition)
+        | DomEventData::CompositionEnd(composition) => {
+            define_value(&event, "data", js_str(&composition.data), context);
+            set_event_interface(ctx, &event, "CompositionEvent", context);
         }
 
         DomEventData::BeforeInput(before_input) => {
@@ -494,8 +504,6 @@ pub(crate) fn create_event_for_dom_event(
             define_value(&event, "inputType", js_str("insertText"), context);
         }
 
-        DomEventData::Load | DomEventData::Error => {}
-
         DomEventData::Submit(submit) => {
             let submitter = match submit.submitter {
                 Some(node_id) => super::node_wrapper(ctx, node_id, context).into(),
@@ -503,6 +511,10 @@ pub(crate) fn create_event_for_dom_event(
             };
             define_value(&event, "submitter", submitter, context);
             set_event_interface(ctx, &event, "SubmitEvent", context);
+        }
+
+        DomEventData::SelectionChange | DomEventData::Load | DomEventData::Error => {
+            set_event_interface(ctx, &event, "Event", context)
         }
 
         _ => {}

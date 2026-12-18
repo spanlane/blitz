@@ -239,6 +239,7 @@ impl WheelGesture {
 
     /// Place a wheel event consumed outside [`handle_wheel`] in the gesture, keeping any
     /// active target latch alive until the gesture ends.
+    #[cfg(feature = "custom-widget")]
     pub(crate) fn track(&mut self, event: &BlitzWheelEvent, timestamp: Timestamp) -> WheelAxes {
         let (axes, mode) = self.track_event(event, false, timestamp);
         if matches!(mode, LatchMode::Gesture { ends: true }) {

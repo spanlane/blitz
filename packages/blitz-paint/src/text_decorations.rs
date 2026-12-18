@@ -226,8 +226,8 @@ pub(crate) fn resolve_decoration_entry(
     let line = text.text_decoration_line;
     // Decorations propagate through the box tree, and a `display: contents` element
     // generates no box, so its decorations have no effect on descendants.
-    let decoration = (!is_contents && inline_opacity > 0.0 && line.intersects(drawn_lines))
-        .then(|| {
+    let decoration =
+        (!is_contents && inline_opacity > 0.0 && line.intersects(drawn_lines)).then(|| {
             // `text-decoration-color: currentColor` (the initial value) resolves against
             // the decorating box's own colour, not the descendant run's.
             let color = text
@@ -333,8 +333,8 @@ fn decoration_size(
 /// `double_dir` points away from the text (`+1` = down, `-1` = up) and is used to place the
 /// second line of a `double` decoration.
 #[allow(clippy::too_many_arguments)]
-fn draw_decoration_line(
-    scene: &mut impl PaintScene,
+fn draw_decoration_line<S: PaintScene>(
+    scene: &mut S,
     transform: Affine,
     scale: f64,
     x0: f64,
@@ -355,78 +355,59 @@ fn draw_decoration_line(
     if w <= 0.0 {
         return;
     }
-    let top_y = (baseline - offset) as f64;
-    let y = top_y + (size / 2.0) as f64;
+    let y_top = (baseline - offset) as f64;
     let size = size as f64;
-    let butt_stroke = Stroke::new(size).with_caps(Cap::Butt);
-    let [_a, b, c, d, _tx, ty] = transform.as_coeffs();
-    let is_axis_aligned = b == 0.0 && c == 0.0 && d != 0.0;
-    let snap_y = |local_y: f64| -> f64 {
-        let snapped_device_y = (ty + d * local_y).round();
-        (snapped_device_y - ty) / d
-    };
+    let y = y_top + size / 2.0;
 
+    let [_, b, c, d, _, f] = transform.as_coeffs();
+    let axis_aligned = b == 0.0 && c == 0.0 && d != 0.0;
+    let draw_solid_line = |scene: &mut S, line_y_top: f64| {
+        if axis_aligned {
+            let snapped_device_y = (d * line_y_top + f).round();
+            let snapped_y = (snapped_device_y - f) / d;
+            let rect = Rect::new(x, snapped_y, x + w, snapped_y + size);
+            scene.fill(
+                Fill::NonZero,
+                transform,
+                brush,
+                None,
+                &rect,
+                AntiAliasing::Enabled,
+            );
+        } else {
+            let butt_stroke = Stroke::new(size).with_caps(Cap::Butt);
+            let cy = line_y_top + size / 2.0;
+            let line = kurbo::Line::new((x, cy), (x + w, cy));
+            scene.stroke(
+                &butt_stroke,
+                transform,
+                brush,
+                None,
+                &line,
+                AntiAliasing::Enabled,
+            );
+        }
+    };
     match deco_style {
         TextDecorationStyle::None => {
             // no line. Equivalent to `text-decoration-line: none`
         }
         // `solid`
         TextDecorationStyle::Solid => {
-            if is_axis_aligned {
-                let y_top = snap_y(top_y);
-                let rect = Rect::new(x, y_top, x + w, y_top + size);
-                scene.fill(
-                    Fill::NonZero,
-                    transform,
-                    brush,
-                    None,
-                    &rect,
-                    AntiAliasing::Enabled,
-                );
-            } else {
-                let line = kurbo::Line::new((x, y), (x + w, y));
-                scene.stroke(
-                    &butt_stroke,
-                    transform,
-                    brush,
-                    None,
-                    &line,
-                    AntiAliasing::Enabled,
-                );
-            }
+            draw_solid_line(scene, y_top);
         }
         // Two lines, each `size` thick, separated by a 1px (CSS) gap. This
         // matches Chrome, where the second line is offset by `thickness + 1px`
         // and sits further from the text (below for underline, above for
         // overline).
         TextDecorationStyle::Double => {
-            let one_css_px = scale.round().max(1.0);
-            if is_axis_aligned {
-                for line_top in [top_y, top_y + double_dir * (size + one_css_px)] {
-                    let y_top = snap_y(line_top);
-                    let rect = Rect::new(x, y_top, x + w, y_top + size);
-                    scene.fill(
-                        Fill::NonZero,
-                        transform,
-                        brush,
-                        None,
-                        &rect,
-                        AntiAliasing::Enabled,
-                    );
-                }
+            let gap = if axis_aligned {
+                scale.round().max(1.0)
             } else {
-                for cy in [y, y + double_dir * (size + one_css_px)] {
-                    let line = kurbo::Line::new((x, cy), (x + w, cy));
-                    scene.stroke(
-                        &butt_stroke,
-                        transform,
-                        brush,
-                        None,
-                        &line,
-                        AntiAliasing::Enabled,
-                    );
-                }
-            }
+                scale
+            };
+            draw_solid_line(scene, y_top);
+            draw_solid_line(scene, y_top + double_dir * (size + gap));
         }
         // Round dots (diameter = line thickness) spaced one dot apart.
         TextDecorationStyle::Dotted => {
@@ -806,7 +787,14 @@ pub(crate) fn draw_line_text_shadows(
 
             let shadow_transform = transform * Affine::translate(shadow.offset);
             for run in batch() {
-                draw_glyph_run(scene, &run, shadow.color, shadow_transform, cut, options.hint);
+                draw_glyph_run(
+                    scene,
+                    &run,
+                    shadow.color,
+                    shadow_transform,
+                    cut,
+                    options.hint,
+                );
             }
             if has_decorations {
                 flush_line_decorations(

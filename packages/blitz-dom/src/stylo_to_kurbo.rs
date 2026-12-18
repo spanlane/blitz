@@ -218,10 +218,9 @@ mod tests {
 
     #[test]
     fn scale3d_and_translate3d_project_to_2d_affine() {
-        let combined = resolve_div_transform(
-            "translate3d(10px, 20px, 0px) scale3d(0.95, 0.95, 0.95)",
-        )
-        .expect("translate3d + scale3d should resolve to a 2D Affine");
+        let combined =
+            resolve_div_transform("translate3d(10px, 20px, 0px) scale3d(0.95, 0.95, 0.95)")
+                .expect("translate3d + scale3d should resolve to a 2D Affine");
         assert_affine_approx(combined, [0.95, 0.0, 0.0, 0.95, 10.0, 20.0]);
 
         let scale_only = resolve_div_transform("scale3d(0.95, 0.95, 0.95)")

@@ -10,10 +10,11 @@ use std::sync::Arc;
 const CANVAS: u32 = 120;
 
 fn doc(html: &str, scale: f32) -> HtmlDocument {
+    let s = (CANVAS as f32 * scale).round() as u32;
     let mut d = HtmlDocument::from_html(
         html,
         DocumentConfig {
-            viewport: Some(Viewport::new(CANVAS, CANVAS, scale, ColorScheme::Light)),
+            viewport: Some(Viewport::new(s, s, scale, ColorScheme::Light)),
             html_parser_provider: Some(Arc::new(HtmlProvider) as _),
             ..Default::default()
         },
@@ -26,7 +27,7 @@ fn sample(html: &str, scale: f32, x: f32, y: f32) -> [u8; 3] {
     let s = (CANVAS as f32 * scale).round() as u32;
     let mut d = doc(html, scale);
     let b = render_to_buffer::<VelloCpuImageRenderer, _>(
-        |sc| paint_scene(sc, &mut d, scale as f64, s, s, 0, 0),
+        |sc| paint_scene(sc, &mut d, 1.0, s, s, 0, 0),
         s,
         s,
     );

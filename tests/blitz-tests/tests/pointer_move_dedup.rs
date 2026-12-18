@@ -138,9 +138,8 @@ fn real_move_and_reentry_after_leave_still_dispatch() {
     let item = harness.node("#item");
     let original = mouse_event(50.0, 50.0, 50.0, 50.0);
 
-    let initial = harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(
-        original.clone(),
-    ))]);
+    let initial =
+        harness.dispatch_recorded([UiEvent::untimed(UiEventData::PointerMove(original.clone()))]);
     assert_eq!(
         initial.iter().filter(|name| *name == "pointermove").count(),
         1

@@ -680,12 +680,6 @@ fn start_angle(bt_width: f64, br_width: f64, radii: Vec2) -> f64 {
     s.atan() * 2.0
 }
 
-/// The radii of a corner `by` away from the border box's edge, around the same centre: a
-/// rounded corner keeps its centre and grows or shrinks with the distance, never below zero.
-fn grow_radii(radii: Vec2, by: f64) -> Vec2 {
-    Vec2::new((radii.x + by).max(0.0), (radii.y + by).max(0.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

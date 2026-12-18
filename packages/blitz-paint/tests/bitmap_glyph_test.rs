@@ -60,9 +60,10 @@ fn test_apple_color_emoji_contract_representative_glyphs() {
     }
 
     // Direct bitmap glyph index (first available sbix glyph in Apple Color Emoji)
-    let first_sbix_gid = 112;
-    let glyph = extract_raster_glyph(&font_bytes, 0, first_sbix_gid, 32)
-        .expect("Glyph 112 must be extracted as a valid raster glyph");
+    let (first_sbix_gid, glyph) = (1..face.number_of_glyphs())
+        .find_map(|gid| extract_raster_glyph(&font_bytes, 0, gid, 32).map(|g| (gid, g)))
+        .expect("Apple Color Emoji must contain at least one extractable sbix raster glyph");
+    assert!(first_sbix_gid > 0);
     assert_eq!(&glyph.data[..8], &PNG_MAGIC_HEADER);
     assert!(glyph.width > 0.0);
     assert!(glyph.height > 0.0);

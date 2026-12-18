@@ -1,9 +1,9 @@
 use crate::NodeTree;
 use crate::caret::CaretBlinkState;
-use crate::events::{DragMode, EventQueue, WheelGesture, handle_dom_event};
+use crate::events::{DragMode, EventQueue, ImeComposition, WheelGesture, handle_dom_event};
 use crate::layout::construct::ConstructionTask;
 use crate::layout::damage::ALL_DAMAGE;
-use crate::mutator::{ViewportMut, is_data_url};
+use crate::mutator::ViewportMut;
 use crate::net::{
     ImageHandler, Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler,
     StylesheetLoader,
@@ -26,7 +26,7 @@ use bitflags::bitflags;
 use blitz_traits::devtools::DevtoolSettings;
 use blitz_traits::events::{
     BlitzFocusEvent, BlitzImeEvent, BlitzInputEvent, BlitzKeyEvent, BlitzPointerEvent,
-    BlitzPointerId, BlitzResizeEvent, BlitzViewportResizeEvent, DomEvent, DomEventData,
+    BlitzPointerId, BlitzResizeEvent, BlitzWindowResizeEvent, DomEvent, DomEventData,
     EventDispatchSource, HitResult, MouseEventButtons, PointerCoords, UiEvent,
 };
 use blitz_traits::navigation::{DummyNavigationProvider, NavigationProvider};
@@ -37,7 +37,7 @@ use blitz_traits::time::Timestamp;
 use cursor_icon::CursorIcon;
 use keyboard_types::{Key, Modifiers, NamedKey};
 use linebender_resource_handle::Blob;
-use markup5ever::{LocalName, local_name, ns};
+use markup5ever::{LocalName, local_name};
 use parley::FontContext;
 use parley_web::{InlineBuilderScratch, TextEditorDriver};
 use selectors::matching::QuirksMode;
@@ -414,6 +414,7 @@ pub struct BaseDocument {
     pub(crate) last_client_pointer_position: Option<taffy::Point<f32>>,
     /// The node each captured pointer's events are sent to, instead of the node under it
     pub(crate) pointer_captures: SmallVec<[(BlitzPointerId, NodeId); 2]>,
+    pub(crate) window_focused: bool,
     /// The node which is currently focussed (if any)
     pub(crate) focus_node_id: Option<NodeId>,
     /// Whether the most recent modality-relevant interaction was keyboard-driven
@@ -426,6 +427,7 @@ pub struct BaseDocument {
     /// The last committed value of the currently focused text input (if any), used to
     /// decide whether to dispatch a `change` event on Enter or blur.
     pub(crate) focused_input_committed_value: Option<String>,
+    pub(crate) ime_composition: Option<ImeComposition>,
     /// The node which is currently active via pointer press (if any)
     pub(crate) active_node_id: Option<NodeId>,
     /// The node which is currently armed/active via Space keydown (if any)
@@ -454,7 +456,8 @@ pub struct BaseDocument {
     pub(crate) active_scroll_nodes: Vec<ScrollTarget>,
     /// Events which have been generated but not yet dispatched. Drained by the
     /// [`EventDriver`](crate::EventDriver).
-    pub(crate) pending_events: EventQueue,
+    pending_events: EventQueue,
+    pending_selectionchange: Vec<NodeId>,
     /// Nodes being observed for layout size changes, refcounted per node.
     pub(crate) resize_observers: HashMap<NodeId, ResizeObserverEntry>,
     /// The trackpad scroll gesture under way, locked to its main axis
@@ -511,8 +514,7 @@ pub struct BaseDocument {
 
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
-    /// Value is a list of (node_id, image_type) pairs waiting for the image.
-    pub(crate) pending_images: HashMap<String, Vec<(NodeId, ImageType)>>,
+    pub(crate) pending_images: HashMap<String, PendingImage>,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
@@ -549,6 +551,12 @@ pub struct BaseDocument {
     pub(crate) counter_content: HashMap<(NodeId, u8), String>,
     /// Reusable buffers for document-wide passes.
     pub(crate) scratch: DocumentScratch,
+}
+
+/// An in-flight image fetch and the nodes waiting on it.
+pub(crate) struct PendingImage {
+    pub(crate) request_id: usize,
+    pub(crate) waiters: Vec<(NodeId, ImageType)>,
 }
 
 /// Buffers reused across runs of document-wide passes to avoid reallocating
@@ -679,11 +687,13 @@ impl BaseDocument {
             hover_hit_node_id: None,
             hover_node_is_text: false,
             last_client_pointer_position: None,
+            window_focused: true,
             focus_node_id: None,
             had_keyboard_event: true,
             last_focus_options: FocusOptions::default(),
             caret_blink: CaretBlinkState::default(),
             focused_input_committed_value: None,
+            ime_composition: None,
             active_node_id: None,
             keyboard_active_node_id: None,
             mousedown_node_id: None,
@@ -729,6 +739,7 @@ impl BaseDocument {
             scroll_animation: ScrollAnimationState::None,
             active_scroll_nodes: Vec::new(),
             pending_events: EventQueue::default(),
+            pending_selectionchange: Vec::new(),
             resize_observers: HashMap::new(),
             wheel_gesture: WheelGesture::default(),
             text_selection: TextSelection::default(),
@@ -900,36 +911,74 @@ impl BaseDocument {
     /// in which case `node_id` is queued for it. Callers check `image_cache` first.
     pub(crate) fn fetch_image(&mut self, url: url::Url, node_id: NodeId, image_type: ImageType) {
         let waiting = (node_id, image_type);
-        let request_url = url.as_str().to_string();
-        if let Some(waiting_list) = self.pending_images.get_mut(&request_url) {
+        if let Some(pending) = self.pending_images.get_mut(url.as_str()) {
             #[cfg(feature = "tracing")]
             tracing::info!("Image {url} already pending, queueing node {node_id}");
-            if !waiting_list.contains(&waiting) {
-                waiting_list.push(waiting);
+            if !pending.waiters.contains(&waiting) {
+                pending.waiters.push(waiting);
             }
             return;
         }
 
         #[cfg(feature = "tracing")]
         tracing::info!("Fetching image {url}");
-        self.pending_images.insert(request_url, vec![waiting]);
         let mut request = self.build_request(url.clone());
         request.headers.insert(
             http::header::ACCEPT,
             http::HeaderValue::from_static("image/*, */*;q=0.8"),
         );
-        self.net_provider.fetch(
+        let handler = ResourceHandler::new(
+            self.tx.clone(),
             self.id(),
-            request,
-            ResourceHandler::boxed(
-                self.tx.clone(),
-                self.id(),
-                None, // Don't pass node_id, we'll handle it via pending_images
-                url,
-                self.shell_provider.clone(),
-                ImageHandler::new(image_type, self.font_ctx.clone()),
-            ),
+            None, // Don't pass node_id, we'll handle it via pending_images
+            url.clone(),
+            self.shell_provider.clone(),
+            ImageHandler::new(image_type, self.font_ctx.clone()),
         );
+        self.pending_images.insert(
+            url.as_str().to_string(),
+            PendingImage {
+                request_id: handler.request_id(),
+                waiters: vec![waiting],
+            },
+        );
+        self.net_provider
+            .fetch(self.id(), request, Box::new(handler));
+    }
+
+    /// Remove `node_id` from all in-flight `ImageType::Image` waiter lists without
+    /// dropping the `pending_images` entry itself (preserving in-flight coalescing).
+    pub(crate) fn remove_pending_image_waiter(&mut self, node_id: NodeId) {
+        let target = (node_id, ImageType::Image);
+        for pending in self.pending_images.values_mut() {
+            pending.waiters.retain(|entry| *entry != target);
+        }
+    }
+
+    /// Remove and return the waiters for `request_url`, if `request_id` is its current request.
+    fn take_pending_image(
+        &mut self,
+        request_url: &str,
+        request_id: usize,
+    ) -> Vec<(NodeId, ImageType)> {
+        match self.pending_images.get(request_url) {
+            Some(pending) if pending.request_id == request_id => {
+                self.pending_images.remove(request_url).unwrap().waiters
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `node_id` is an in-document element whose current image source
+    /// resolves to `request_url`.
+    fn node_matches_image_url(&self, node_id: NodeId, request_url: &str) -> bool {
+        self.get_node(node_id)
+            .filter(|node| node.flags.is_in_document())
+            .and_then(|node| node.element_data())
+            .and_then(|el| el.image_source_attr())
+            .filter(|src| !src.is_empty())
+            .and_then(|src| self.resolve_url(src))
+            .is_some_and(|resolved| resolved.as_str() == request_url)
     }
 
     pub fn favicon_url(&self) -> Option<String> {
@@ -955,6 +1004,48 @@ impl BaseDocument {
 
     pub fn get_node_mut(&mut self, node_id: NodeId) -> Option<&mut Node> {
         self.nodes.get_mut(node_id)
+    }
+
+    /// Returns whether the window containing this document has focus.
+    pub fn has_focus(&self) -> bool {
+        self.window_focused
+    }
+
+    pub(crate) fn set_window_focused_at(&mut self, focused: bool, timestamp: Timestamp) {
+        for &node_id in &self.sub_document_nodes {
+            if let Some(mut sub_doc) = self
+                .nodes
+                .get_mut(node_id)
+                .and_then(|node| node.subdoc_mut())
+                .map(|doc| doc.inner_mut())
+            {
+                sub_doc.set_window_focused_at(focused, timestamp);
+            }
+        }
+
+        if self.window_focused == focused {
+            return;
+        }
+        self.window_focused = focused;
+
+        let data = if focused {
+            self.reset_caret_blink();
+            if self.has_focused_text_input() {
+                self.shell_provider.request_redraw();
+            }
+            DomEventData::WindowFocus
+        } else {
+            self.caret_blink.anchor_time = None;
+            self.unactive_node();
+            self.mousedown_node_id = None;
+            self.drag_mode = DragMode::None;
+            if let Some(id) = self.focus_node_id {
+                self.cancel_ime_composition(id, timestamp);
+            }
+            self.shell_provider.request_redraw();
+            DomEventData::WindowBlur
+        };
+        self.queue_ua_event(self.root_node().id, data, timestamp);
     }
 
     pub fn get_focussed_node_id(&self) -> Option<NodeId> {
@@ -987,7 +1078,7 @@ impl BaseDocument {
     /// [`set_focus_to`](Self::set_focus_to), embedder code) can generate them without
     /// access to a driver.
     ///
-    /// A `scroll`, `resize`, or `viewportresize` event replaces an event of the same
+    /// A `scroll`, `resize`, or `windowresize` event replaces an event of the same
     /// kind for the same target at the back of the queue, so several of them queued before
     /// the queue is drained dispatch one event with the latest data. Only the back of the
     /// queue is considered, which keeps these events in order relative to other events.
@@ -1010,6 +1101,37 @@ impl BaseDocument {
         ));
     }
 
+    /// Queue an engine-generated event to be dispatched next.
+    pub(crate) fn queue_ua_event_front(
+        &mut self,
+        target: NodeId,
+        data: DomEventData,
+        timestamp: Timestamp,
+    ) {
+        self.pending_events.push_front(DomEvent::new(
+            target,
+            data,
+            EventDispatchSource::UserAgent,
+            timestamp,
+        ));
+    }
+
+    pub(crate) fn queue_selectionchange(&mut self, target: NodeId, timestamp: Timestamp) {
+        if self.pending_selectionchange.contains(&target) || !self.nodes.contains_key(target) {
+            return;
+        }
+        self.pending_selectionchange.push(target);
+        let mut event = DomEvent::new(
+            target,
+            DomEventData::SelectionChange,
+            EventDispatchSource::UserAgent,
+            timestamp,
+        );
+        // Bubbles from text controls, but not when fired at the document.
+        event.bubbles = target != self.root_node_id;
+        self.queue_event(event);
+    }
+
     /// Take the next queued event (see [`queue_event`](Self::queue_event)), discarding
     /// events whose target node has been dropped since they were queued.
     ///
@@ -1018,10 +1140,24 @@ impl BaseDocument {
     pub fn pop_pending_event(&mut self) -> Option<DomEvent> {
         loop {
             let event = self.pending_events.pop()?;
+            // A listener can schedule a new selectionchange as soon as this one is dispatched.
+            if matches!(event.data, DomEventData::SelectionChange)
+                && event.source == EventDispatchSource::UserAgent
+                && let Some(index) = self
+                    .pending_selectionchange
+                    .iter()
+                    .position(|&id| id == event.target)
+            {
+                self.pending_selectionchange.swap_remove(index);
+            }
             if self.nodes.contains_key(event.target) {
                 return Some(event);
             }
         }
+    }
+
+    pub(crate) fn on_event_queue_drained(&mut self) {
+        self.pending_selectionchange.clear();
     }
 
     /// Whether there are queued events waiting to be dispatched
@@ -1238,7 +1374,7 @@ impl BaseDocument {
             let mut inner = sub_document.inner_mut();
             inner.rebase_clock(self.frame_time);
             inner.set_caret_blink_interval(self.caret_blink.interval);
-            inner.set_window_focused(self.caret_blink.window_focused);
+            inner.set_window_focused(self.window_focused);
         }
         self.nodes[node_id]
             .element_data_mut()
@@ -1386,6 +1522,7 @@ impl BaseDocument {
             return;
         }
 
+        self.reset_ime_composition(node_id);
         if self.hover_node_id == Some(node_id) {
             self.hover_node_id = self.nearest_surviving_element_ancestor(node_id);
             self.hover_node_is_text = false;
@@ -1451,7 +1588,7 @@ impl BaseDocument {
         if self.text_selection.anchor.node_or_parent == Some(node_id)
             || self.text_selection.focus.node_or_parent == Some(node_id)
         {
-            self.text_selection.clear();
+            self.clear_text_selection();
         }
         if self
             .hovered_scrollbar
@@ -1462,7 +1599,10 @@ impl BaseDocument {
         let drag_references_node = match &self.drag_mode {
             DragMode::Panning(state) => state.target == node_id,
             DragMode::ScrollbarDrag(state) => state.scrollbar.node_id == node_id,
-            DragMode::Selecting | DragMode::None => false,
+            DragMode::PendingSelection { .. }
+            | DragMode::Selecting
+            | DragMode::SelectionCancelled
+            | DragMode::None => false,
         };
         if drag_references_node {
             self.drag_mode = DragMode::None;
@@ -1844,40 +1984,6 @@ impl BaseDocument {
         self.add_stylesheet_for_node(sheet, node_id);
     }
 
-    fn parse_media_list(&self, media: &str) -> MediaList {
-        use cssparser::Parser;
-        use style::stylesheets::CssRuleType;
-
-        let mut context = self.stylo_parser_context(CssRuleType::Media);
-        MediaList::parse(&mut context, &mut Parser::new(media))
-    }
-
-    fn set_stylesheet_media(&self, stylesheet: &DocumentStyleSheet, media: &str) {
-        let list = self.parse_media_list(media);
-        *stylesheet.0.media.write_with(&mut self.guard.write()) = list;
-    }
-
-    /// Whether a `media` attribute value matches the current device
-    pub(crate) fn media_matches(&mut self, media: &str) -> bool {
-        use style::stylesheets::CustomMediaEvaluator;
-
-        let list = self.parse_media_list(media);
-        let quirks_mode = self.stylist.quirks_mode();
-        list.evaluate(
-            self.stylist_device(),
-            quirks_mode,
-            &mut CustomMediaEvaluator::none(),
-        )
-    }
-
-    pub(crate) fn update_stylesheet_media(&mut self, node_id: NodeId, media: &str) {
-        if let Some(sheet) = self.nodes_to_stylesheet.get(&node_id) {
-            self.set_stylesheet_media(sheet, media);
-            self.stylist
-                .force_stylesheet_origins_dirty(Origin::Author.into());
-        }
-    }
-
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
         if let Some(media) = self.nodes[node_id].element_data().and_then(|element| {
             element
@@ -1971,33 +2077,17 @@ impl BaseDocument {
         let resource = match res.result {
             Ok(resource) => resource,
             Err(err) => {
-                let url = res.request_url.as_str();
-                let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+                let waiting_nodes = self.take_pending_image(&res.request_url, res.request_id);
                 #[cfg(feature = "tracing")]
                 tracing::warn!(
-                    url = url,
+                    url = res.request_url.as_str(),
                     waiting_nodes = waiting_nodes.len(),
                     error = err.as_str(),
                     "Resource load failed"
                 );
                 #[cfg(not(feature = "tracing"))]
                 let _ = err;
-                for (node_id, image_type) in waiting_nodes {
-                    if image_type == ImageType::Image
-                        && self.get_node(node_id).is_some_and(|node| {
-                            node.element_data().is_some_and(|element| {
-                                element.name.ns == ns!(html)
-                                    && element.name.local == local_name!("img")
-                            })
-                        })
-                        && self
-                            .resolved_image_src(node_id)
-                            .is_some_and(|src| src.as_str() == url)
-                    {
-                        let timestamp = self.frame_time();
-                        self.queue_ua_event(node_id, DomEventData::Error, timestamp);
-                    }
-                }
+                self.handle_failed_image(&res.request_url, waiting_nodes);
                 return;
             }
         };
@@ -2018,13 +2108,13 @@ impl BaseDocument {
             Resource::Image(_kind, width, height, image_data) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
-                self.apply_loaded_image(&res.request_url, image);
+                self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
             #[cfg(feature = "svg")]
             Resource::Svg(_kind, svg) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Svg(svg);
-                self.apply_loaded_image(&res.request_url, image);
+                self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {
@@ -2041,11 +2131,16 @@ impl BaseDocument {
                 // means CSS `font-family: 'Avenir Book'` won't match a font
                 // file that internally identifies as `Avenir 45 Book`. fontique takes one
                 // weight and one style, so a range registers as its lowest.
+                let unicode_range = overrides
+                    .descriptors
+                    .unicode_range
+                    .map(parley::fontique::UnicodeRangeSet::new);
                 let info_override = parley::fontique::FontInfoOverride {
                     family_name: overrides.family_name.as_deref(),
                     weight: overrides.descriptors.weight.map(|(min, _)| min),
                     style: overrides.descriptors.style.map(|(min, _)| min),
                     width: overrides.descriptors.width.map(|(min, _)| min),
+                    unicode_range: unicode_range.as_ref(),
                     ..Default::default()
                 };
 
@@ -2083,9 +2178,8 @@ impl BaseDocument {
 
     /// Cache a loaded image and apply it to all nodes waiting on it
     /// (`<img>` elements, `background-image` layers and `mask-image` layers).
-    fn apply_loaded_image(&mut self, request_url: &str, image: ImageData) {
-        // Get all nodes waiting for this image
-        let waiting_nodes = self.pending_images.remove(request_url).unwrap_or_default();
+    fn apply_loaded_image(&mut self, request_url: &str, request_id: usize, image: ImageData) {
+        let waiting_nodes = self.take_pending_image(request_url, request_id);
 
         #[cfg(feature = "tracing")]
         tracing::info!(
@@ -2097,40 +2191,37 @@ impl BaseDocument {
         self.image_cache
             .insert(request_url.to_string(), image.clone());
 
+        let timestamp = self.frame_time();
+
         // Apply to all waiting nodes
         for (node_id, image_type) in waiting_nodes {
-            let is_current = self
-                .resolved_image_src(node_id)
-                .is_some_and(|src| src.as_str() == request_url);
-            let Some(node) = self.get_node_mut(node_id) else {
-                continue;
-            };
-
             match image_type {
                 ImageType::Image => {
-                    if !is_current {
+                    if !self.node_matches_image_url(node_id, request_url) {
                         continue;
                     }
-                    let is_html_image = node.element_data().is_some_and(|element| {
-                        element.name.local == local_name!("img") && element.name.ns == ns!(html)
-                    });
+                    let node = &mut self.nodes[node_id];
                     let element = node.element_data_mut().unwrap();
                     #[cfg(feature = "custom-widget")]
                     if element.custom_widget_data().is_some() {
                         continue;
                     }
+                    let is_html_img = element.is_html_img();
                     element.special_data = SpecialElementData::Image(Box::new(image.clone()));
 
                     // Clear layout cache
                     node.clear_layout_cache();
                     node.insert_damage(ALL_DAMAGE);
-                    if is_html_image {
-                        let timestamp = self.frame_time();
+
+                    if is_html_img {
                         self.queue_ua_event(node_id, DomEventData::Load, timestamp);
                     }
                 }
 
                 ImageType::Background(idx) | ImageType::Mask(idx) => {
+                    let Some(node) = self.get_node_mut(node_id) else {
+                        continue;
+                    };
                     let layer_image = node.element_data_mut().and_then(|el| {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
@@ -2139,7 +2230,10 @@ impl BaseDocument {
                         };
                         images.get_mut(idx)
                     });
-                    if let Some(Some(layer_image)) = layer_image {
+                    // A restyle can reuse this layer index for a different URL mid-fetch.
+                    if let Some(Some(layer_image)) = layer_image
+                        && layer_image.url.as_str() == request_url
+                    {
                         layer_image.status = Status::Ok;
                         layer_image.image = image.clone();
                     }
@@ -2148,16 +2242,26 @@ impl BaseDocument {
         }
     }
 
-    fn resolved_image_src(&self, node_id: NodeId) -> Option<url::Url> {
-        let element = self.get_node(node_id)?.element_data()?;
-        let src = if element.name.ns == ns!(svg) {
-            element
-                .svg_href()
-                .filter(|href| !href.starts_with('#') && !is_data_url(href))?
-        } else {
-            element.attr(local_name!("src"))?
-        };
-        self.resolve_url(src)
+    /// Clear stale image data and queue `error` events for HTML `<img>` elements
+    /// whose fetch or decode failed.
+    fn handle_failed_image(&mut self, request_url: &str, waiting_nodes: Vec<(NodeId, ImageType)>) {
+        let timestamp = self.frame_time();
+
+        for (node_id, image_type) in waiting_nodes {
+            if image_type == ImageType::Image && self.node_matches_image_url(node_id, request_url) {
+                let node = &mut self.nodes[node_id];
+                let element = node.element_data().unwrap();
+                #[cfg(feature = "custom-widget")]
+                if element.custom_widget_data().is_some() {
+                    continue;
+                }
+                let is_html_img = element.is_html_img();
+                node.clear_image_data();
+                if is_html_img {
+                    self.queue_ua_event(node_id, DomEventData::Error, timestamp);
+                }
+            }
+        }
     }
 
     /// Snapshot the node's pre-mutation state (element state and attributes) ahead of
@@ -2307,7 +2411,7 @@ impl BaseDocument {
         cb(&mut self.nodes[node_id]);
     }
 
-    // Takes (x, y) co-ordinates (relative to the )
+    /// Hit-test viewport-relative coordinates in CSS pixels.
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
         self.hit_with_scrollbar(x, y).0
     }
@@ -2330,8 +2434,7 @@ impl BaseDocument {
             return None;
         }
 
-        let scroll = self.viewport_scroll();
-        let Some(hit) = self.hit(x + scroll.x as f32, y + scroll.y as f32) else {
+        let Some(hit) = self.hit(x, y) else {
             // The point is within the viewport but over no box: the root element
             // (which covers the viewport in an HTML document) is the hit target
             return self.try_root_element().map(|root| root.id);
@@ -2702,6 +2805,7 @@ impl BaseDocument {
                     node.remove_focus_within()
                 });
             }
+            self.cancel_ime_composition(id, timestamp);
             self.commit_focused_input_change(id, timestamp);
             self.focus_node_id = None;
             self.last_focus_options = FocusOptions::default();
@@ -2889,6 +2993,7 @@ impl BaseDocument {
         }
 
         if let Some(id) = old_focus_node_id {
+            self.cancel_ime_composition(id, timestamp);
             self.commit_focused_input_change(id, timestamp);
         }
 
@@ -3174,21 +3279,21 @@ impl BaseDocument {
             tracing::warn!("No DOM - not resolving hit test");
             return (None, None);
         }
+        let scroll = self.viewport_scroll();
         let mut scrollbar = None;
-        let hit = self
-            .root_element()
-            .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
+        let hit = self.root_element().hit_inner(
+            x + scroll.x as f32,
+            y + scroll.y as f32,
+            self.viewport().scale_f64(),
+            &mut scrollbar,
+        );
         (hit, scrollbar)
     }
 
+    /// Update hover at viewport-relative coordinates in CSS pixels.
+    /// Returns whether the hovered node or scrollbar changed.
     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
-        // Record the pointer position in client (unscrolled) coordinates so
-        // that `refresh_hover` can re-resolve hover state after layout or
-        // scroll changes.
-        self.last_client_pointer_position = Some(taffy::Point {
-            x: x - self.viewport_scroll().x as f32,
-            y: y - self.viewport_scroll().y as f32,
-        });
+        self.last_client_pointer_position = Some(taffy::Point { x, y });
 
         let (hit, hovered_scrollbar) = self.hit_with_scrollbar(x, y);
         // A faded-out thumb is not interactive: pointer moves never fade
@@ -3228,10 +3333,7 @@ impl BaseDocument {
             return self.set_hover_to(x, y);
         };
 
-        self.last_client_pointer_position = Some(taffy::Point {
-            x: x - self.viewport_scroll().x as f32,
-            y: y - self.viewport_scroll().y as f32,
-        });
+        self.last_client_pointer_position = Some(taffy::Point { x, y });
         self.set_hover_node(Some(target), false)
     }
 
@@ -3294,10 +3396,8 @@ impl BaseDocument {
         if !self.pointer_captures.is_empty() {
             return false;
         }
-        let x = pos.x + self.viewport_scroll().x as f32;
-        let y = pos.y + self.viewport_scroll().y as f32;
         let prev_hover = self.hover_state();
-        let changed = self.set_hover_to(x, y);
+        let changed = self.set_hover_to(pos.x, pos.y);
         if self.hover_state() != prev_hover {
             self.update_cursor();
         }
@@ -3626,7 +3726,7 @@ impl BaseDocument {
         if viewport_size_changed && std::mem::replace(&mut self.viewport_initialized, true) {
             self.queue_ua_event(
                 self.root_node().id,
-                DomEventData::ViewportResize(BlitzViewportResizeEvent {
+                DomEventData::WindowResize(BlitzWindowResizeEvent {
                     width: new_css_size.width,
                     height: new_css_size.height,
                 }),
@@ -4104,21 +4204,29 @@ impl BaseDocument {
             return;
         };
 
-        let edited = if let Some(text_input) = node
+        let mut edited = false;
+        let mut selection_changed = false;
+        if let Some(text_input) = node
             .element_data_mut()
             .and_then(|el| el.text_input_data_mut())
         {
-            let mut font_ctx = self.font_ctx.lock().unwrap();
-            let layout_ctx = &mut self.layout_ctx;
-            let driver = text_input.editor.driver(&mut font_ctx, layout_ctx);
-            cb(driver);
-            true
-        } else {
-            false
-        };
+            let previous = text_input.selection_endpoints();
+            {
+                let mut font_ctx = self.font_ctx.lock().unwrap();
+                let driver = text_input
+                    .editor
+                    .driver(&mut font_ctx, &mut self.layout_ctx);
+                cb(driver);
+            }
+            edited = true;
+            selection_changed = text_input.selection_endpoints() != previous;
+        }
 
         if edited && self.focus_node_id == Some(node_id) {
             self.reset_caret_blink();
+        }
+        if selection_changed {
+            self.queue_selectionchange(node_id, self.frame_time());
         }
     }
 
@@ -4177,9 +4285,8 @@ impl BaseDocument {
 
     // Text selection methods
 
-    /// Find the text position (inline_root_id, byte_offset) at a given point.
-    /// Uses hit() for proper coordinate transformation, then finds the inline root
-    /// and byte offset.
+    /// Find the text position (inline_root_id, byte_offset) at a viewport-relative
+    /// point in CSS pixels.
     pub fn find_text_position(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
         let hit = self.hit(x, y)?;
         let hit_node = self.get_node(hit.node_id)?;
@@ -4196,19 +4303,19 @@ impl BaseDocument {
         focus_node: NodeId,
         focus_offset: usize,
     ) {
-        self.text_selection =
+        let mut selection =
             TextSelection::new(anchor_node, anchor_offset, focus_node, focus_offset);
 
         // For anonymous blocks, switch to storing parent+sibling_index (stable reference)
         if let (Some(parent), Some(idx)) = self.anonymous_block_location(anchor_node) {
-            self.text_selection
-                .anchor
-                .set_anonymous(parent, idx, anchor_offset);
+            selection.anchor.set_anonymous(parent, idx, anchor_offset);
         }
         if let (Some(parent), Some(idx)) = self.anonymous_block_location(focus_node) {
-            self.text_selection
-                .focus
-                .set_anonymous(parent, idx, focus_offset);
+            selection.focus.set_anonymous(parent, idx, focus_offset);
+        }
+        if selection != self.text_selection {
+            self.text_selection = selection;
+            self.queue_selectionchange(self.root_node_id, self.frame_time());
         }
     }
 
@@ -4252,11 +4359,15 @@ impl BaseDocument {
 
     /// Clear the text selection
     pub fn clear_text_selection(&mut self) {
-        self.text_selection.clear();
+        if self.text_selection != TextSelection::default() {
+            self.text_selection.clear();
+            self.queue_selectionchange(self.root_node_id, self.frame_time());
+        }
     }
 
     /// Update the selection focus point (used during mouse drag to extend selection).
     pub fn update_selection_focus(&mut self, focus_node: NodeId, focus_offset: usize) {
+        let previous = self.text_selection.focus.clone();
         // For anonymous blocks, store parent+sibling_index; otherwise store node directly
         if let (Some(parent), Some(idx)) = self.anonymous_block_location(focus_node) {
             self.text_selection
@@ -4265,9 +4376,13 @@ impl BaseDocument {
         } else {
             self.text_selection.set_focus(focus_node, focus_offset);
         }
+        if self.text_selection.focus != previous {
+            self.queue_selectionchange(self.root_node_id, self.frame_time());
+        }
     }
 
-    /// Extend text selection to the given point. Returns true if selection was updated.
+    /// Extend text selection to a viewport-relative point in CSS pixels.
+    /// Returns true if selection was updated.
     /// This is a convenience method that combines find_text_position and update_selection_focus.
     pub fn extend_text_selection_to_point(&mut self, x: f32, y: f32) -> bool {
         if !self.text_selection.anchor.is_some() {
@@ -5317,6 +5432,7 @@ mod font_face_override_tests {
                         weight: Some((FontWeight::new(800.0), FontWeight::new(800.0))),
                         style: Some((FontStyle::Italic, FontStyle::Italic)),
                         width: None,
+                        unicode_range: None,
                     },
                 },
             )),
@@ -6923,7 +7039,6 @@ mod user_select_tests {
                 MouseEventButton::Main,
                 MouseEventButtons::Primary,
             ))));
-            drop(driver);
             assert_eq!(doc.drag_mode, DragMode::Selecting);
         }
     }
@@ -7137,8 +7252,9 @@ mod redirected_image_tests {
         );
         assert!(doc.pending_images.contains_key(REQUEST_URL));
 
+        let request_id = doc.pending_images[REQUEST_URL].request_id;
         doc.load_resource(ResourceLoadResponse {
-            request_id: 0,
+            request_id,
             node_id: None,
             request_url: REQUEST_URL.to_string(),
             resolved_url: Some(FINAL_URL.to_string()),

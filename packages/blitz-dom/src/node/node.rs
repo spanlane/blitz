@@ -1,4 +1,6 @@
+use super::SpecialElementData;
 use crate::Document;
+use crate::layout::damage::ALL_DAMAGE;
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext, hoisted_child_position};
 use bitflags::bitflags;
 use blitz_traits::events::{
@@ -252,6 +254,18 @@ impl Node {
             }
             NodeData::Document(data) => data.layout_data.as_deref_mut(),
             _ => None,
+        }
+    }
+
+    /// Clear any loaded image on this node and invalidate layout/paint.
+    pub fn clear_image_data(&mut self) {
+        let Some(el) = self.element_data_mut() else {
+            return;
+        };
+        if matches!(el.special_data, SpecialElementData::Image(_)) {
+            el.special_data = SpecialElementData::None;
+            self.clear_layout_cache();
+            self.insert_damage(ALL_DAMAGE);
         }
     }
 
@@ -1609,10 +1623,9 @@ impl Node {
             let ancestor = self.tree().get(id)?;
             let position = hoisted_child_position(self.tree(), self.id, id);
             let location = ancestor.final_layout().location;
-            if !ancestor.matches_overflow_clip(
-                x - position.x - location.x,
-                y - position.y - location.y,
-            ) {
+            if !ancestor
+                .matches_overflow_clip(x - position.x - location.x, y - position.y - location.y)
+            {
                 return None;
             }
             current = ancestor.containing_block();
@@ -1656,6 +1669,10 @@ impl Node {
 
         if let Some(t) = self.transform().as_deref() {
             let p = t.inverse() * kurbo::Point::new(x as f64 * scale, y as f64 * scale);
+            // A non-invertible transform hides the entire subtree from hit testing.
+            if !p.is_finite() {
+                return None;
+            }
             x = (p.x / scale) as f32;
             y = (p.y / scale) as f32;
         }

@@ -20,10 +20,10 @@ use blitz_traits::{
         EventDispatchSource, EventState, KeyState, MouseEventButton, MouseEventButtons, Point,
         PointerCoords, PointerDetails, UiEvent, UiEventData,
     },
-    time::Timestamp,
     navigation::{NavigationOptions, NavigationProvider},
     net::{Body, EntryValue},
     shell::{ColorScheme, FileDialogFilter, ShellProvider, Viewport},
+    time::Timestamp,
 };
 use dioxus_core::prelude::*;
 use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
@@ -1523,8 +1523,16 @@ fn disabled_button_input_inert_anchor_ignores_disabled() {
 
     let (ax, ay) = node_center(&doc, alink);
     let pe = mouse_event(ax, ay);
-    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerDown(pe.clone())));
-    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerUp(pe)));
+    drive(
+        &mut doc,
+        &mut h,
+        UiEvent::untimed(UiEventData::PointerDown(pe.clone())),
+    );
+    drive(
+        &mut doc,
+        &mut h,
+        UiEvent::untimed(UiEventData::PointerUp(pe)),
+    );
     assert_eq!(nav.take().len(), 1);
 }
 
@@ -1635,8 +1643,16 @@ fn keyboard_activation_preserves_focus_visible_ring() {
     // Contrast: mouse click on #chk clears FOCUSRING (FocusSource::Pointer)
     let (cx, cy) = node_center(&doc, chk);
     let pe = mouse_event(cx, cy);
-    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerDown(pe.clone())));
-    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerUp(pe)));
+    drive(
+        &mut doc,
+        &mut h,
+        UiEvent::untimed(UiEventData::PointerDown(pe.clone())),
+    );
+    drive(
+        &mut doc,
+        &mut h,
+        UiEvent::untimed(UiEventData::PointerUp(pe)),
+    );
     assert_eq!(doc.get_focussed_node_id(), Some(chk));
     assert!(!state_of(&doc, chk).contains(ElementState::FOCUSRING));
 }
@@ -1654,10 +1670,26 @@ fn keyboard_click_after_mouse_dblclick_no_spurious_dblclick() {
     let pe = mouse_event(bx, by);
 
     // Two quick mouse clicks produce 1 DoubleClick (leaving click_count == 2 if not reset)
-    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerDown(pe.clone())));
-    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerUp(pe.clone())));
-    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerDown(pe.clone())));
-    drive(&mut doc, &mut h, UiEvent::untimed(UiEventData::PointerUp(pe)));
+    drive(
+        &mut doc,
+        &mut h,
+        UiEvent::untimed(UiEventData::PointerDown(pe.clone())),
+    );
+    drive(
+        &mut doc,
+        &mut h,
+        UiEvent::untimed(UiEventData::PointerUp(pe.clone())),
+    );
+    drive(
+        &mut doc,
+        &mut h,
+        UiEvent::untimed(UiEventData::PointerDown(pe.clone())),
+    );
+    drive(
+        &mut doc,
+        &mut h,
+        UiEvent::untimed(UiEventData::PointerUp(pe)),
+    );
     assert_eq!(h.clicks_on(btn), 2);
     assert_eq!(h.dblclicks_on(btn), 1);
 

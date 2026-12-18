@@ -5,10 +5,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::StyleThreading;
-#[cfg(feature = "svg")]
-use crate::layout::damage::CONSTRUCT_BOX;
 use crate::document::DocumentFlags;
 use crate::layout::counters::element_styles_use_counters;
+#[cfg(feature = "svg")]
+use crate::layout::damage::CONSTRUCT_BOX;
 use crate::node::Node;
 #[cfg(feature = "svg")]
 use markup5ever::{local_name, ns};
@@ -46,9 +46,11 @@ impl crate::document::BaseDocument {
         style::thread_state::enter(ThreadState::LAYOUT);
 
         let guard = self.guard.clone();
+        let author = guard.read();
+        let ua_or_user = guard.read();
         let guards = StylesheetGuards {
-            author: &guard.read(),
-            ua_or_user: &guard.read(),
+            author: &author,
+            ua_or_user: &ua_or_user,
         };
 
         if let Some(root) = self.nodes[self.root_node_id].first_element_child() {
@@ -133,9 +135,11 @@ impl crate::document::BaseDocument {
             }
         }
         self.snapshots.clear();
+        drop(ua_or_user);
+        drop(author);
 
         for event in animation_driver.finish(self) {
-            self.pending_events.push(event);
+            self.queue_event(event);
         }
         let sets = self.animations.sets.read();
         self.has_active_animations = sets.values().any(|state| state.needs_animation_ticks());
@@ -409,17 +413,15 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             let was_displayed =
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
             #[cfg(feature = "svg")]
-            let svg_prev_style = el
-                .0
-                .element_data()
-                .is_some_and(|e| e.name.ns == ns!(svg))
-                .then(|| data.styles.get_primary().cloned())
-                .flatten();
+            let svg_prev_style =
+                el.0.element_data()
+                    .is_some_and(|e| e.name.ns == ns!(svg))
+                    .then(|| data.styles.get_primary().cloned())
+                    .flatten();
             recalc_style_at(self, context, el, &mut data, note_child);
 
             #[cfg(feature = "svg")]
-            if let (Some(old_style), Some(new_style)) =
-                (svg_prev_style, data.styles.get_primary())
+            if let (Some(old_style), Some(new_style)) = (svg_prev_style, data.styles.get_primary())
                 && svg_paint_or_color_changed(&old_style, new_style)
                 && let Some(svg_root_id) = outermost_svg_ancestor(el.0)
             {

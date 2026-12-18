@@ -1,7 +1,7 @@
 use blitz_traits::{
     SmolStr,
     events::{
-        BlitzBeforeInputEvent, BlitzImeEvent, BlitzInputType, BlitzKeyEvent, BlitzSelectEvent,
+        BlitzBeforeInputEvent, BlitzInputType, BlitzKeyEvent, BlitzSelectEvent,
         BlitzSelectionDirection,
     },
 };
@@ -20,7 +20,11 @@ pub enum GeneratedTextInputEvent {
     BeforeInput(BlitzBeforeInputEvent),
     Input,
     Select,
+    SelectionChange,
     PreEditChange,
+    CompositionStart,
+    CompositionUpdate(SmolStr),
+    CompositionEnd(SmolStr),
     Submit,
 }
 
@@ -55,7 +59,7 @@ pub struct TextInputData {
     pub scroll_offset: f32,
     /// Offset (in physical CSS px) of the unrounded content box origin from the rounded one in
     /// `final_layout`. Paint draws text from the unrounded origin so that it keeps its sub-pixel
-    /// position while box edges stay snapped. Set by the `writing-mode` layout pass; zero otherwise.
+    /// position while box edges stay snapped. Set by the layout rounding pass.
     pub content_box_subpixel_offset: taffy::Point<f32>,
 }
 
@@ -86,28 +90,42 @@ impl TextInputData {
         }
     }
 
-    pub(crate) fn selection_change(
+    pub(crate) fn selection_change_events(
         &self,
         previous: TextSelectionEndpoints,
-    ) -> Option<BlitzSelectEvent> {
+        fire_select: bool,
+    ) -> (bool, Option<BlitzSelectEvent>) {
         let current = self.selection_endpoints();
-        let TextSelectionEndpoints { anchor, focus } = current;
-        if anchor == focus || current == previous {
-            return None;
+        if current == previous {
+            return (false, None);
         }
-        let (start, end, direction) = if anchor < focus {
-            (anchor, focus, BlitzSelectionDirection::Forward)
-        } else {
-            (focus, anchor, BlitzSelectionDirection::Backward)
+        if !fire_select || current.anchor == current.focus {
+            return (true, None);
+        }
+        (true, Some(self.selection_data_for(current)))
+    }
+
+    /// The current text control selection, including a collapsed caret.
+    pub fn selection_data(&self) -> BlitzSelectEvent {
+        self.selection_data_for(self.selection_endpoints())
+    }
+
+    fn selection_data_for(&self, endpoints: TextSelectionEndpoints) -> BlitzSelectEvent {
+        let TextSelectionEndpoints { anchor, focus } = endpoints;
+        let direction = match anchor.cmp(&focus) {
+            std::cmp::Ordering::Less => BlitzSelectionDirection::Forward,
+            std::cmp::Ordering::Greater => BlitzSelectionDirection::Backward,
+            std::cmp::Ordering::Equal => BlitzSelectionDirection::None,
         };
+        let (start, end) = (anchor.min(focus), anchor.max(focus));
         let text = self.editor.raw_text();
         let start_utf16 = text[..start].encode_utf16().count();
         let end_utf16 = start_utf16 + text[start..end].encode_utf16().count();
-        Some(BlitzSelectEvent {
+        BlitzSelectEvent {
             utf8_range: Range::from(start..end),
             utf16_range: Range::from(start_utf16..end_utf16),
             direction,
-        })
+        }
     }
 
     pub(crate) fn set_scale(&mut self, scale: f32) {
@@ -409,8 +427,7 @@ impl TextInputData {
         layout_ctx: &mut LayoutContext<TextBrush>,
         event: BlitzKeyEvent,
     ) -> Option<GeneratedTextInputEvent> {
-        // Do nothing if it is a keyup event
-        if !event.state.is_pressed() {
+        if !event.state.is_pressed() || event.is_composing {
             return None;
         }
 
@@ -583,29 +600,22 @@ impl TextInputData {
                     ));
                 }
             }
+            #[cfg(target_os = "macos")]
+            Key::Named(NamedKey::Backspace) if action_mod => {
+                return Some(GeneratedTextInputEvent::BeforeInput(
+                    self.before_input_event(BlitzInputType::DeleteSoftLineBackward, None, false),
+                ));
+            }
+            #[cfg(not(target_os = "macos"))]
             Key::Named(NamedKey::Backspace) => {
-                #[cfg(target_os = "macos")]
-                if action_mod {
-                    return Some(GeneratedTextInputEvent::BeforeInput(
-                        self.before_input_event(
-                            BlitzInputType::DeleteSoftLineBackward,
-                            None,
-                            false,
-                        ),
-                    ));
-                }
-
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let input_type = if action_mod {
-                        BlitzInputType::DeleteWordBackward
-                    } else {
-                        BlitzInputType::DeleteContentBackward
-                    };
-                    return Some(GeneratedTextInputEvent::BeforeInput(
-                        self.before_input_event(input_type, None, false),
-                    ));
-                }
+                let input_type = if action_mod {
+                    BlitzInputType::DeleteWordBackward
+                } else {
+                    BlitzInputType::DeleteContentBackward
+                };
+                return Some(GeneratedTextInputEvent::BeforeInput(
+                    self.before_input_event(input_type, None, false),
+                ));
             }
 
             _ => {}
@@ -1013,71 +1023,11 @@ impl TextInputData {
 
         None
     }
-
-    pub(crate) fn apply_ime_event(
-        &mut self,
-        font_ctx: &mut FontContext,
-        layout_ctx: &mut LayoutContext<TextBrush>,
-        event: BlitzImeEvent,
-    ) -> Option<GeneratedTextInputEvent> {
-        match event {
-            BlitzImeEvent::Enabled => {
-                // Do nothing
-                None
-            }
-            BlitzImeEvent::Disabled => {
-                self.editor.driver(font_ctx, layout_ctx).clear_compose();
-                Some(GeneratedTextInputEvent::PreEditChange)
-            }
-            BlitzImeEvent::Commit(text) => {
-                let is_composing = self.editor.is_composing();
-                let input_type = if is_composing {
-                    BlitzInputType::InsertCompositionText
-                } else {
-                    BlitzInputType::InsertText
-                };
-                Some(GeneratedTextInputEvent::BeforeInput(
-                    self.before_input_event(input_type, Some(SmolStr::from(text)), is_composing),
-                ))
-            }
-            BlitzImeEvent::Preedit(text, cursor) => {
-                let mut driver = self.editor.driver(font_ctx, layout_ctx);
-                if text.is_empty() {
-                    driver.clear_compose();
-                } else {
-                    driver.set_compose(&text, cursor);
-                }
-                Some(GeneratedTextInputEvent::PreEditChange)
-            }
-            BlitzImeEvent::DeleteSurrounding {
-                before_bytes,
-                after_bytes,
-            } => {
-                let _ = before_bytes;
-                let _ = after_bytes;
-                // TODO
-                None
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn apply_ime_and_before_input(
-        input: &mut TextInputData,
-        font_ctx: &mut FontContext,
-        layout_ctx: &mut LayoutContext<TextBrush>,
-        event: BlitzImeEvent,
-    ) {
-        if let Some(GeneratedTextInputEvent::BeforeInput(before_input)) =
-            input.apply_ime_event(font_ctx, layout_ctx, event)
-        {
-            input.apply_before_input_event(font_ctx, layout_ctx, &before_input);
-        }
-    }
 
     #[test]
     fn a_new_value_puts_the_caret_at_its_end() {
@@ -1101,50 +1051,6 @@ mod tests {
         input.set_text(&mut font_ctx, &mut layout_ctx, "Hello @world ");
         assert_eq!(input.editor.selection_focus(), 6);
     }
-
-    #[test]
-    fn ime_commit_replaces_preedit() {
-        for committed in ["完成", ""] {
-            for cursor in [Some((3, 3)), None] {
-                let mut input = TextInputData::new(false);
-                let mut font_ctx = FontContext::new();
-                let mut layout_ctx = LayoutContext::new();
-                apply_ime_and_before_input(
-                    &mut input,
-                    &mut font_ctx,
-                    &mut layout_ctx,
-                    BlitzImeEvent::Preedit("仮".into(), cursor),
-                );
-                apply_ime_and_before_input(
-                    &mut input,
-                    &mut font_ctx,
-                    &mut layout_ctx,
-                    BlitzImeEvent::Commit(committed.into()),
-                );
-                assert_eq!(input.editor.text(), committed);
-                apply_ime_and_before_input(
-                    &mut input,
-                    &mut font_ctx,
-                    &mut layout_ctx,
-                    BlitzImeEvent::Disabled,
-                );
-                assert_eq!(input.editor.text(), committed);
-            }
-        }
-    }
-
-    #[test]
-    fn ime_commit_without_preedit() {
-        let mut input = TextInputData::new(false);
-        apply_ime_and_before_input(
-            &mut input,
-            &mut FontContext::new(),
-            &mut LayoutContext::new(),
-            BlitzImeEvent::Commit("text".into()),
-        );
-        assert_eq!(input.editor.text(), "text");
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_apple_keybinding_and_keydown_do_not_double_apply() {
@@ -1172,8 +1078,8 @@ mod tests {
         );
 
         // 1. Backspace: AppleStandardKeybinding("deleteBackward:") + KeyDown(Backspace) -> deletes 1 char
-        let Some(GeneratedTextInputEvent::BeforeInput(before_input)) =
-            input.apply_apple_standard_keybinding(&mut font_ctx, &mut layout_ctx, "deleteBackward:")
+        let Some(GeneratedTextInputEvent::BeforeInput(before_input)) = input
+            .apply_apple_standard_keybinding(&mut font_ctx, &mut layout_ctx, "deleteBackward:")
         else {
             panic!("expected BeforeInput for deleteBackward:");
         };

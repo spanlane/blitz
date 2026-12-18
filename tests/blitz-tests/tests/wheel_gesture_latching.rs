@@ -26,7 +26,10 @@ fn trackpad_gesture_and_momentum_stay_latched_to_inner_scroller() {
     harness.wheel_gesture_at(50.0, 50.0, 0.0, -100.0, Moved, Momentum);
     harness.wheel_gesture_at(50.0, 50.0, 0.0, 0.0, Ended, Momentum);
 
-    assert_eq!(harness.base().get_node(inner).unwrap().scroll_offset().y, 50.0);
+    assert_eq!(
+        harness.base().get_node(inner).unwrap().scroll_offset().y,
+        50.0
+    );
     assert_eq!(harness.base().viewport_scroll().y, 0.0);
 }
 
@@ -65,7 +68,10 @@ fn zero_delta_started_then_moved_latches_inner_scroller() {
     harness.wheel_gesture_at(50.0, 50.0, 0.0, -100.0, Moved, Finger);
     harness.wheel_gesture_at(50.0, 50.0, 0.0, 0.0, Ended, Finger);
 
-    assert_eq!(harness.base().get_node(inner).unwrap().scroll_offset().y, 50.0);
+    assert_eq!(
+        harness.base().get_node(inner).unwrap().scroll_offset().y,
+        50.0
+    );
     assert_eq!(harness.base().viewport_scroll().y, 0.0);
 }
 
@@ -78,7 +84,10 @@ fn discrete_wheel_ticks_stay_latched_until_pointer_moves() {
     harness.wheel_gesture_at(50.0, 50.0, 0.0, -30.0, Moved, Wheel);
     harness.wheel_gesture_at(50.0, 50.0, 0.0, -100.0, Moved, Wheel);
     harness.wheel_gesture_at(50.0, 50.0, 0.0, -100.0, Moved, Wheel);
-    assert_eq!(harness.base().get_node(inner).unwrap().scroll_offset().y, 50.0);
+    assert_eq!(
+        harness.base().get_node(inner).unwrap().scroll_offset().y,
+        50.0
+    );
     assert_eq!(harness.base().viewport_scroll().y, 0.0);
 
     // Moving the pointer >1px clears the latch and starts a fresh chain to outer document.
@@ -146,7 +155,10 @@ fn removing_latched_node_clears_latch_cleanly() {
     let inner = harness.node("#inner");
 
     harness.wheel_gesture_at(50.0, 50.0, 0.0, -10.0, Started, Finger);
-    assert_eq!(harness.base().get_node(inner).unwrap().scroll_offset().y, 10.0);
+    assert_eq!(
+        harness.base().get_node(inner).unwrap().scroll_offset().y,
+        10.0
+    );
 
     {
         let mut doc = harness.base_mut();

@@ -907,8 +907,14 @@ impl<Rend: WindowRenderer> View<Rend> {
                 self.doc.handle_ui_event(UiEvent::new(UiEventData::Wheel(event), now));
                 self.refresh_wakeup_deadline_after_input();
             }
-            WindowEvent::Focused(is_focused) => {
-                self.doc.inner_mut().set_window_focused(is_focused);
+            WindowEvent::Focused(focused) => {
+                let event = if focused {
+                    UiEventData::WindowFocus
+                } else {
+                    self.input_state.set_modifiers(Modifiers::empty());
+                    UiEventData::WindowBlur
+                };
+                self.doc.handle_ui_event(UiEvent::new(event, now));
                 self.refresh_wakeup_deadline_after_input();
             }
             WindowEvent::TouchpadPressure { .. } => {}

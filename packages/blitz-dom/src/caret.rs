@@ -25,9 +25,6 @@ pub(crate) struct CaretBlinkState {
     pub(crate) anchor_time: Option<f64>,
     /// Current caret visibility phase.
     pub(crate) visible: bool,
-    /// Whether the host window currently has OS focus. Defaults to `true` so headless and
-    /// snapshot harnesses render focused carets without synthesizing a window-focus event.
-    pub(crate) window_focused: bool,
 }
 
 impl Default for CaretBlinkState {
@@ -36,7 +33,6 @@ impl Default for CaretBlinkState {
             interval: Some(DEFAULT_CARET_BLINK_INTERVAL),
             anchor_time: None,
             visible: true,
-            window_focused: true,
         }
     }
 }
@@ -86,31 +82,7 @@ impl BaseDocument {
     /// the DOM's `activeElement` (`focus_node_id` is preserved). Regaining window focus resets
     /// the blink cycle to visible. Propagates to embedded sub-documents.
     pub fn set_window_focused(&mut self, focused: bool) {
-        for &node_id in &self.sub_document_nodes {
-            if let Some(mut sub_doc) = self
-                .nodes
-                .get_mut(node_id)
-                .and_then(|node| node.subdoc_mut())
-                .map(|doc| doc.inner_mut())
-            {
-                sub_doc.set_window_focused(focused);
-            }
-        }
-
-        if self.caret_blink.window_focused == focused {
-            return;
-        }
-
-        self.caret_blink.window_focused = focused;
-        if focused {
-            self.reset_caret_blink();
-        } else {
-            self.caret_blink.anchor_time = None;
-        }
-
-        if self.has_focused_text_input() {
-            self.shell_provider.request_redraw();
-        }
+        self.set_window_focused_at(focused, self.frame_time());
     }
 
     /// Whether the focused text input's caret should currently be painted.
@@ -186,7 +158,7 @@ impl BaseDocument {
     }
 
     fn caret_blink_target(&self) -> Option<NodeId> {
-        if !self.caret_blink.window_focused {
+        if !self.window_focused {
             return None;
         }
         let node_id = self.focus_node_id?;
@@ -209,7 +181,7 @@ impl BaseDocument {
             .is_some_and(|input_data| input_data.editor.is_composing())
     }
 
-    fn has_focused_text_input(&self) -> bool {
+    pub(crate) fn has_focused_text_input(&self) -> bool {
         self.focus_node_id.is_some_and(|node_id| {
             self.nodes
                 .get(node_id)
@@ -335,7 +307,9 @@ mod tests {
         mutator.append_children(html, &[body]);
         mutator.append_children(root_id, &[html]);
         drop(mutator);
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.0),
+        ));
         (doc, control, redraws)
     }
 
@@ -381,7 +355,9 @@ mod tests {
     fn move_left_event() -> UiEvent {
         #[cfg(target_os = "macos")]
         {
-            UiEvent::untimed(blitz_traits::events::UiEventData::AppleStandardKeybinding("moveLeft:".into()))
+            UiEvent::untimed(blitz_traits::events::UiEventData::AppleStandardKeybinding(
+                "moveLeft:".into(),
+            ))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -396,7 +372,9 @@ mod tests {
     fn move_right_event() -> UiEvent {
         #[cfg(target_os = "macos")]
         {
-            UiEvent::untimed(blitz_traits::events::UiEventData::AppleStandardKeybinding("moveRight:".into()))
+            UiEvent::untimed(blitz_traits::events::UiEventData::AppleStandardKeybinding(
+                "moveRight:".into(),
+            ))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -411,7 +389,9 @@ mod tests {
     fn select_left_event() -> UiEvent {
         #[cfg(target_os = "macos")]
         {
-            UiEvent::untimed(blitz_traits::events::UiEventData::AppleStandardKeybinding("moveLeftAndModifySelection:".into()))
+            UiEvent::untimed(blitz_traits::events::UiEventData::AppleStandardKeybinding(
+                "moveLeftAndModifySelection:".into(),
+            ))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -446,25 +426,35 @@ mod tests {
             assert!(doc.is_caret_visible());
             assert_eq!(doc.needs_wakeup_in(0.0), Some(DEFAULT_CARET_BLINK_INTERVAL));
 
-            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
+            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+                std::time::Duration::from_secs_f64(0.0),
+            ));
             assert!(doc.is_caret_visible(), "{tag}: visible at t=0.0");
             assert_duration_near(doc.needs_wakeup_in(0.0), Duration::from_millis(530));
             assert_duration_near(doc.needs_wakeup_in(0.30), Duration::from_millis(230));
 
-            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.53)));
+            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+                std::time::Duration::from_secs_f64(0.53),
+            ));
             assert!(!doc.is_caret_visible(), "{tag}: hidden at t=0.53");
             assert_duration_near(doc.needs_wakeup_in(0.53), Duration::from_millis(530));
             assert_duration_near(doc.needs_wakeup_in(0.80), Duration::from_millis(260));
 
-            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.06)));
+            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+                std::time::Duration::from_secs_f64(1.06),
+            ));
             assert!(doc.is_caret_visible(), "{tag}: visible again at t=1.06");
             assert_duration_near(doc.needs_wakeup_in(1.06), Duration::from_millis(530));
 
             // Non-zero anchor with IEEE 754 representation boundary (`10.53 - 10.0`).
             doc.reset_caret_blink();
-            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(10.0)));
+            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+                std::time::Duration::from_secs_f64(10.0),
+            ));
             assert!(doc.is_caret_visible(), "{tag}: visible at anchor t=10.0");
-            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(10.53)));
+            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+                std::time::Duration::from_secs_f64(10.53),
+            ));
             assert!(
                 !doc.is_caret_visible(),
                 "{tag}: must toggle at t=10.53 without float drift"
@@ -478,14 +468,22 @@ mod tests {
         let (mut doc, input, _) = make_text_control_doc("input", "hello");
         assert!(doc.set_focus_to(input));
 
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.0),
+        ));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.0),
+        ));
         assert!(doc.is_caret_visible());
 
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.53),
+        ));
         assert!(!doc.is_caret_visible());
         // Simulates DioxusNativeApplication double-resolve or resolve_and_settle at same t.
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.53),
+        ));
         assert!(
             !doc.is_caret_visible(),
             "repeated resolve(0.53) must not double-toggle caret back on"
@@ -503,12 +501,16 @@ mod tests {
         assert!(doc.is_caret_visible());
 
         // First real resolve latches anchor at t=1.0.
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(1.0),
+        ));
         assert_eq!(doc.caret_blink.anchor_time, Some(1.0));
         assert!(doc.is_caret_visible());
 
         // Blinks off at t=1.53.
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(1.53),
+        ));
         assert!(!doc.is_caret_visible());
 
         // Subsequent measurement pass must not disturb phase or anchor.
@@ -523,9 +525,13 @@ mod tests {
         assert!(doc.set_focus_to(input));
 
         let blink_off = |doc: &mut BaseDocument, base: f64| {
-            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(base)));
+            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+                std::time::Duration::from_secs_f64(base),
+            ));
             assert!(doc.is_caret_visible());
-            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(base + 0.53)));
+            doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+                std::time::Duration::from_secs_f64(base + 0.53),
+            ));
             assert!(!doc.is_caret_visible());
         };
 
@@ -533,16 +539,22 @@ mod tests {
         blink_off(&mut doc, 0.0);
         {
             let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
-            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::KeyDown(keydown(
-                Key::Character("!".into()),
-                Modifiers::empty(),
-                Some("!"),
-            ))));
+            driver.handle_ui_event(UiEvent::untimed(
+                blitz_traits::events::UiEventData::KeyDown(keydown(
+                    Key::Character("!".into()),
+                    Modifiers::empty(),
+                    Some("!"),
+                )),
+            ));
         }
         assert!(doc.is_caret_visible());
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(2.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(2.0),
+        ));
         assert!(doc.is_caret_visible());
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(2.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(2.53),
+        ));
         assert!(!doc.is_caret_visible());
 
         // 2. Pressing ArrowLeft (platform move-left) and Action+ArrowLeft reset to visible.
@@ -555,11 +567,13 @@ mod tests {
         blink_off(&mut doc, 3.0);
         {
             let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
-            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::KeyDown(keydown(
-                Key::Named(NamedKey::ArrowLeft),
-                ACTION_MOD,
-                None,
-            ))));
+            driver.handle_ui_event(UiEvent::untimed(
+                blitz_traits::events::UiEventData::KeyDown(keydown(
+                    Key::Named(NamedKey::ArrowLeft),
+                    ACTION_MOD,
+                    None,
+                )),
+            ));
         }
         assert!(doc.is_caret_visible());
 
@@ -567,7 +581,9 @@ mod tests {
         blink_off(&mut doc, 4.0);
         {
             let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
-            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::Paste("xy".into())));
+            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::Paste(
+                "xy".into(),
+            )));
         }
         assert!(doc.is_caret_visible());
 
@@ -579,18 +595,22 @@ mod tests {
         let click_y = pos.y + layout.size.height * 0.5;
         {
             let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
-            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerMove(pointer_event(
-                click_x,
-                click_y,
-                MouseEventButton::Main,
-                MouseEventButtons::None,
-            ))));
-            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::PointerDown(pointer_event(
-                click_x,
-                click_y,
-                MouseEventButton::Main,
-                MouseEventButtons::Primary,
-            ))));
+            driver.handle_ui_event(UiEvent::untimed(
+                blitz_traits::events::UiEventData::PointerMove(pointer_event(
+                    click_x,
+                    click_y,
+                    MouseEventButton::Main,
+                    MouseEventButtons::None,
+                )),
+            ));
+            driver.handle_ui_event(UiEvent::untimed(
+                blitz_traits::events::UiEventData::PointerDown(pointer_event(
+                    click_x,
+                    click_y,
+                    MouseEventButton::Main,
+                    MouseEventButtons::Primary,
+                )),
+            ));
         }
         assert!(doc.is_caret_visible());
 
@@ -626,22 +646,28 @@ mod tests {
     fn caret_blink_hidden_during_non_collapsed_selection_and_restored_on_collapse() {
         let (mut doc, input, _) = make_text_control_doc("input", "hello world");
         assert!(doc.set_focus_to(input));
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.0),
+        ));
         assert!(doc.is_caret_visible());
         assert!(doc.needs_wakeup_in(0.0).is_some());
 
         // SelectAll hides caret and stops blink wakeup.
         {
             let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
-            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::KeyDown(keydown(
-                Key::Character("a".into()),
-                ACTION_MOD,
-                None,
-            ))));
+            driver.handle_ui_event(UiEvent::untimed(
+                blitz_traits::events::UiEventData::KeyDown(keydown(
+                    Key::Character("a".into()),
+                    ACTION_MOD,
+                    None,
+                )),
+            ));
         }
         assert!(!doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(0.0), None);
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.53),
+        ));
         assert!(!doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(0.53), None);
 
@@ -669,8 +695,12 @@ mod tests {
     fn caret_blink_window_focus_gating_preserves_active_element() {
         let (mut doc, input, redraws) = make_text_control_doc("input", "hello");
         assert!(doc.set_focus_to(input));
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.0),
+        ));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.53),
+        ));
         assert!(!doc.is_caret_visible());
 
         let redraws_before = redraws.load(Ordering::SeqCst);
@@ -685,7 +715,9 @@ mod tests {
         assert!(redraws.load(Ordering::SeqCst) > redraws_before);
 
         // Resolving while blurred keeps caret hidden and wakeup cleared.
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.06)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(1.06),
+        ));
         assert!(!doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(1.06), None);
 
@@ -700,9 +732,13 @@ mod tests {
         );
         assert!(redraws.load(Ordering::SeqCst) > redraws_before);
 
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(2.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(2.0),
+        ));
         assert!(doc.is_caret_visible());
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(2.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(2.53),
+        ));
         assert!(!doc.is_caret_visible());
     }
 
@@ -710,47 +746,62 @@ mod tests {
     fn caret_blink_ime_preedit_and_drag_selecting_steady_hold() {
         let (mut doc, input, _) = make_text_control_doc("input", "hello");
         assert!(doc.set_focus_to(input));
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.0),
+        ));
         assert!(doc.is_caret_visible());
 
         // IME preedit with collapsed caret holds caret steadily visible without wakeups.
         {
             let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
-            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::Ime(BlitzImeEvent::Preedit(
-                "ab".into(),
-                Some((2, 2)),
-            ))));
+            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::Ime(
+                BlitzImeEvent::Preedit("ab".into(), Some((2, 2))),
+            )));
         }
         assert!(doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(0.0), None);
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.53),
+        ));
         assert!(doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(0.53), None);
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.06)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(1.06),
+        ));
         assert!(doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(1.06), None);
 
         // Committing IME composition resumes normal blinking from a fresh visible phase.
         {
             let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
-            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::Ime(BlitzImeEvent::Commit("ab".into()))));
+            driver.handle_ui_event(UiEvent::untimed(blitz_traits::events::UiEventData::Ime(
+                BlitzImeEvent::Commit("ab".into()),
+            )));
         }
         assert!(doc.is_caret_visible());
         assert_eq!(
             doc.needs_wakeup_in(1.06),
             Some(DEFAULT_CARET_BLINK_INTERVAL)
         );
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(2.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(2.0),
+        ));
         assert!(doc.is_caret_visible());
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(2.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(2.53),
+        ));
         assert!(!doc.is_caret_visible());
 
         // Active pointer selection drag with collapsed caret holds steady.
         doc.drag_mode = DragMode::Selecting;
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(3.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(3.0),
+        ));
         assert!(doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(3.0), None);
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(3.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(3.53),
+        ));
         assert!(doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(3.53), None);
     }
@@ -761,11 +812,15 @@ mod tests {
         assert!(doc.set_focus_to(input));
 
         // Deterministic visible caret at t=0.0, and `is_animating()` stays false across states.
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.0)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.0),
+        ));
         assert!(doc.is_caret_visible());
         assert!(!doc.is_animating());
 
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(0.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(0.53),
+        ));
         assert!(!doc.is_caret_visible());
         assert!(!doc.is_animating());
 
@@ -773,7 +828,9 @@ mod tests {
         doc.set_caret_blink_interval(None);
         assert!(doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(0.53), None);
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(1.06)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(1.06),
+        ));
         assert!(doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(1.06), None);
         assert!(!doc.is_animating());
@@ -781,8 +838,12 @@ mod tests {
         // `Some(Duration::ZERO)` also disables blinking.
         doc.set_caret_blink_interval(Some(DEFAULT_CARET_BLINK_INTERVAL));
         doc.set_caret_blink_interval(Some(Duration::ZERO));
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(2.0)));
-        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(std::time::Duration::from_secs_f64(2.53)));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(2.0),
+        ));
+        doc.resolve_frame(blitz_traits::time::Timestamp::from_duration(
+            std::time::Duration::from_secs_f64(2.53),
+        ));
         assert!(doc.is_caret_visible());
         assert_eq!(doc.needs_wakeup_in(2.53), None);
         assert!(!doc.is_animating());

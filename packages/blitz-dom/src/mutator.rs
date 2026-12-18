@@ -2,7 +2,6 @@
 use blitz_traits::devtools::{
     AttributeChanged, CharacterDataChanged, MutationRecord, NodeInserted, NodeRemoved,
 };
-use blitz_traits::events::DomEventData;
 use blitz_traits::node_id::NodeId;
 use markup5ever::{LocalName, ns};
 use std::collections::HashSet;
@@ -435,6 +434,7 @@ impl DocumentMutator<'_> {
             if let Some(input_data) = element.text_input_data_mut() {
                 // Update text input value
                 if input_data.editor.raw_text() != value {
+                    let previous = input_data.selection_endpoints();
                     input_data.set_text(
                         &mut self.doc.font_ctx.lock().unwrap(),
                         &mut self.doc.layout_ctx,
@@ -445,6 +445,10 @@ impl DocumentMutator<'_> {
                             Some(input_data.editor.raw_text().to_string());
                     }
                     updated_text_input = true;
+                    if input_data.selection_endpoints() != previous {
+                        self.doc
+                            .queue_selectionchange(node_id, self.doc.frame_time());
+                    }
                 }
             }
             if updated_text_input && self.doc.focus_node_id == Some(node_id) {
@@ -635,11 +639,13 @@ impl DocumentMutator<'_> {
             element.flush_open_state();
         }
 
+        let mut selection_changed = false;
         // Update text input value
         let mut cleared_text_input = false;
         if name.local == local_name!("value") {
             if let Some(input_data) = element.text_input_data_mut() {
                 if input_data.editor.raw_text() != "" {
+                    let previous = input_data.selection_endpoints();
                     input_data.set_text(
                         &mut self.doc.font_ctx.lock().unwrap(),
                         &mut self.doc.layout_ctx,
@@ -650,6 +656,7 @@ impl DocumentMutator<'_> {
                             Some(input_data.editor.raw_text().to_string());
                     }
                     cleared_text_input = true;
+                    selection_changed = input_data.selection_endpoints() != previous;
                 }
             }
         }
@@ -663,7 +670,6 @@ impl DocumentMutator<'_> {
                     element.name.local,
                     local_name!("input") | local_name!("textarea")
                 ) && name.local == local_name!("value")));
-
         let tag = &element.name.local;
         let attr = &name.local;
 
@@ -689,6 +695,13 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
+        } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
+            self.doc.remove_pending_image_waiter(node_id);
+            self.doc.nodes[node_id].clear_image_data();
+        }
+        if selection_changed {
+            self.doc
+                .queue_selectionchange(node_id, self.doc.frame_time());
         }
 
         if cleared_text_input && self.doc.focus_node_id == Some(node_id) {
@@ -1532,14 +1545,6 @@ impl<'doc> DocumentMutator<'doc> {
 
             let node = &mut doc.nodes[node_id];
 
-            // Clear the text selection if one of its endpoints references this node.
-            // This prevents stale selection endpoint references.
-            if doc.text_selection.anchor.node_or_parent == Some(node_id)
-                || doc.text_selection.focus.node_or_parent == Some(node_id)
-            {
-                doc.text_selection.clear();
-            }
-
             // Remove any snapshot for this node to prevent stale snapshot references
             // during style invalidation.
             if node.has_snapshot() {
@@ -1712,42 +1717,28 @@ impl<'doc> DocumentMutator<'doc> {
     /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
     /// which usvg reads from the image cache when parsing the `<svg>`.
     fn load_image(&mut self, target_id: NodeId) {
-        self.doc.pending_images.retain(|_, waiting| {
-            waiting.retain(|(node_id, image_type)| {
-                *node_id != target_id || *image_type != ImageType::Image
-            });
-            !waiting.is_empty()
-        });
+        self.doc.remove_pending_image_waiter(target_id);
 
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
-        let is_html_image =
-            element.name.ns == ns!(html) && element.name.local == local_name!("img");
-        let raw_src = if element.name.ns == ns!(svg) {
-            // usvg resolves `data:` URLs and `#fragment` references itself
-            element
-                .svg_href()
-                .filter(|href| !href.starts_with('#') && !is_data_url(href))
-        } else {
-            element.attr(local_name!("src"))
-        };
-        let Some(raw_src) = raw_src.filter(|src| !src.is_empty()) else {
-            if let Some(element) = self.doc.nodes[target_id].element_data_mut() {
-                if matches!(element.special_data, SpecialElementData::Image(_)) {
-                    element.special_data = SpecialElementData::None;
-                    let node = &mut self.doc.nodes[target_id];
-                    node.clear_layout_cache();
-                    node.insert_damage(ALL_DAMAGE);
+        let is_html_img = element.is_html_img();
+        let raw_src = element.image_source_attr();
+        let has_src = raw_src.is_some();
+        let Some(src) = raw_src
+            .filter(|src| !src.is_empty())
+            .and_then(|src| self.doc.resolve_url(src))
+        else {
+            if is_html_img {
+                self.doc.nodes[target_id].clear_image_data();
+                if has_src {
+                    let timestamp = self.doc.frame_time();
+                    self.doc.queue_ua_event(
+                        target_id,
+                        blitz_traits::events::DomEventData::Error,
+                        timestamp,
+                    );
                 }
-            }
-            return;
-        };
-        let Some(src) = self.doc.resolve_url(raw_src) else {
-            if is_html_image {
-                let timestamp = self.doc.frame_time();
-                self.doc
-                    .queue_ua_event(target_id, DomEventData::Error, timestamp);
             }
             return;
         };
@@ -1761,10 +1752,13 @@ impl<'doc> DocumentMutator<'doc> {
                 SpecialElementData::Image(Box::new(cached_image.clone()));
             node.clear_layout_cache();
             node.insert_damage(ALL_DAMAGE);
-            if is_html_image {
+            if is_html_img {
                 let timestamp = self.doc.frame_time();
-                self.doc
-                    .queue_ua_event(target_id, DomEventData::Load, timestamp);
+                self.doc.queue_ua_event(
+                    target_id,
+                    blitz_traits::events::DomEventData::Load,
+                    timestamp,
+                );
             }
             return;
         }

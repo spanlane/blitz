@@ -24,7 +24,6 @@ use super::{BlockContext, LayoutPassState, resolve_calc_value};
 use crate::document::BaseDocument;
 use crate::dom_node_id;
 use crate::node::Node;
-use style::computed_values::position::T as Position;
 use stylo_taffy::WritingMode;
 use stylo_taffy::WritingModeExt;
 use taffy::{
@@ -222,9 +221,7 @@ impl LayoutPassState<'_> {
     }
 
     /// Convert every `unrounded_layout` (written in the writing mode of the box that placed it) to
-    /// physical coordinates and round it into `final_layout`. Mirrors `taffy::round_layout`,
-    /// which it replaces: rounding is applied to cumulative physical positions so that adjacent
-    /// boxes never gain gaps or overlaps.
+    /// physical coordinates and round it to whole device pixels into `final_layout`.
     pub(crate) fn physicalise_and_round_layout(&mut self, root: NodeId) {
         let viewport = self.stylist.device().au_viewport_size();
         let viewport = Size {
@@ -232,7 +229,8 @@ impl LayoutPassState<'_> {
             height: viewport.height.to_f32_px(),
         };
         let root_wm = self.layout_wm_of(dom_node_id(root));
-        self.physicalise_and_round_inner(root, root_wm, viewport, Point::ZERO, Point::ZERO);
+        let scale = self.viewport.scale();
+        self.physicalise_and_round_inner(root, root_wm, viewport, Point::ZERO, Point::ZERO, scale);
     }
 
     fn physicalise_and_round_inner(
@@ -241,7 +239,8 @@ impl LayoutPassState<'_> {
         placer_wm: WritingMode,
         placer_size: Size<f32>,
         parent_pos: Point<f32>,
-        rounded_parent_pos: Point<f32>,
+        rounded_parent_device_pos: Point<f32>,
+        scale: f32,
     ) {
         let node = &self.doc.nodes[dom_node_id(node_id)];
         let overflow = node.layout_style().overflow();
@@ -253,94 +252,45 @@ impl LayoutPassState<'_> {
             placer_size,
             is_scroll_container,
         );
-
-        let pos = Point {
-            x: parent_pos.x + unrounded.location.x,
-            y: parent_pos.y + unrounded.location.y,
-        };
         let size = unrounded.size;
-        // As in `taffy::round_layout`: the box's outer edges are rounded in absolute coordinates and
-        // every inner edge is rounded relative to them, so adjacent boxes never overlap or gap.
-        let rounded_pos = Point {
-            x: pos.x.round(),
-            y: pos.y.round(),
-        };
-        let rounded_end = Point {
-            x: (pos.x + size.width).round(),
-            y: (pos.y + size.height).round(),
-        };
-        let from_left = |v: f32| (pos.x + v).round() - rounded_pos.x;
-        let from_top = |v: f32| (pos.y + v).round() - rounded_pos.y;
-        let from_right = |v: f32| rounded_end.x - (pos.x + size.width - v).round();
-        let from_bottom = |v: f32| rounded_end.y - (pos.y + size.height - v).round();
-
-        let mut layout = unrounded;
-        layout.location = Point {
-            x: rounded_pos.x - rounded_parent_pos.x,
-            y: rounded_pos.y - rounded_parent_pos.y,
-        };
-        layout.size = Size {
-            width: rounded_end.x - rounded_pos.x,
-            height: rounded_end.y - rounded_pos.y,
-        };
-        layout.scrollbar_size = unrounded.scrollbar_size.map(f32::round);
-        layout.border = taffy::Rect {
-            left: from_left(unrounded.border.left),
-            right: from_right(unrounded.border.right),
-            top: from_top(unrounded.border.top),
-            bottom: from_bottom(unrounded.border.bottom),
-        };
-        layout.padding = taffy::Rect {
-            left: from_left(unrounded.padding.left),
-            right: from_right(unrounded.padding.right),
-            top: from_top(unrounded.padding.top),
-            bottom: from_bottom(unrounded.padding.bottom),
-        };
-        let overflow = unrounded.scrollable_overflow_rect.rect();
-        layout.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
-            taffy::Rect {
-                left: from_left(overflow.left),
-                right: from_left(overflow.right),
-                top: from_top(overflow.top),
-                bottom: from_top(overflow.bottom),
-            },
-            unrounded.scrollable_overflow_rect.is_reversed(),
+        let rounded = super::round::round_node_layout(
+            unrounded,
+            parent_pos,
+            rounded_parent_device_pos,
+            scale,
         );
-
-        let content_box_subpixel_offset = Point {
-            x: (pos.x + unrounded.border.left + unrounded.padding.left)
-                - (rounded_pos.x + layout.border.left + layout.padding.left),
-            y: (pos.y + unrounded.border.top + unrounded.padding.top)
-                - (rounded_pos.y + layout.border.top + layout.padding.top),
-        };
 
         // `unrounded_layout` is left in the placer's writing mode: Taffy's cache may skip re-placing
         // this node on a later layout, and only `final_layout` is read downstream.
-        self.set_final_layout(node_id, &layout);
+        self.set_final_layout(node_id, &rounded.layout);
 
         let wm = self.layout_wm_of(dom_node_id(node_id));
         let node = self.node_from_id_mut(node_id);
         node.layout_data_mut().writing_mode = wm;
-        if let Some(element) = node.element_data_mut() {
-            if let Some(inline_layout) = element.inline_layout_data.as_mut() {
-                inline_layout.content_box_subpixel_offset = content_box_subpixel_offset;
-            }
-            if let Some(list_item) = element.list_item_data.as_mut() {
-                list_item.content_box_subpixel_offset = content_box_subpixel_offset;
-            }
-            if let Some(text_input) = element.text_input_data_mut() {
-                text_input.content_box_subpixel_offset = content_box_subpixel_offset;
-            }
-        }
+        super::round::set_content_box_subpixel_offset(node, rounded.content_box_subpixel_offset);
         for index in 0..self.child_count(node_id) {
             let child = self.get_child_id(node_id, index);
             if !self.is_out_of_flow(child) {
-                self.physicalise_and_round_inner(child, wm, size, pos, rounded_pos);
+                self.physicalise_and_round_inner(
+                    child,
+                    wm,
+                    size,
+                    rounded.pos,
+                    rounded.rounded_device_pos,
+                    scale,
+                );
             }
         }
         for index in 0..self.hoisted_child_count(node_id) {
             let child = self.get_hoisted_child_id(node_id, index);
-            self.physicalise_and_round_inner(child, wm, size, pos, rounded_pos);
+            self.physicalise_and_round_inner(
+                child,
+                wm,
+                size,
+                rounded.pos,
+                rounded.rounded_device_pos,
+                scale,
+            );
         }
     }
 }
@@ -417,72 +367,6 @@ fn mirror_overflow(
         reversed.y = is_scroll_container && !reversed.y;
     }
     taffy::ScrollableOverflow::new(rect, reversed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mirrored_overflow_preserves_both_sides_and_scroll_container_flags() {
-        for is_scroll_container in [false, true] {
-            let original = taffy::ScrollableOverflow::new(
-                taffy::Rect {
-                    left: -96.0,
-                    right: 204.0,
-                    top: -20.0,
-                    bottom: 150.0,
-                },
-                Point { x: false, y: false },
-            );
-            let size = Size {
-                width: 100.0,
-                height: 80.0,
-            };
-            let axes = Point { x: true, y: true };
-            let mirrored = mirror_overflow(original, size, axes, is_scroll_container);
-            assert_eq!(
-                mirrored.rect(),
-                taffy::Rect {
-                    left: -104.0,
-                    right: 196.0,
-                    top: -70.0,
-                    bottom: 100.0
-                }
-            );
-            assert_eq!(
-                mirrored.is_reversed(),
-                Point {
-                    x: is_scroll_container,
-                    y: is_scroll_container
-                }
-            );
-            assert_eq!(
-                mirror_overflow(mirrored, size, axes, is_scroll_container),
-                original
-            );
-        }
-    }
-
-    #[test]
-    fn empty_overflow_remains_without_scrollable_extent_when_mirrored() {
-        let size = Size {
-            width: 100.0,
-            height: 80.0,
-        };
-        let overflow = mirror_overflow(
-            taffy::ScrollableOverflow::ZERO,
-            size,
-            Point { x: true, y: true },
-            true,
-        );
-        let layout = Layout {
-            size,
-            scrollable_overflow_rect: overflow,
-            ..Layout::new()
-        };
-        assert_eq!((layout.scroll_width(), layout.scroll_height()), (0.0, 0.0));
-    }
 }
 
 /// `logical`, written by a placing algorithm running in `placer_wm` within a box of physical size
@@ -607,5 +491,71 @@ impl BaseDocument {
         pos.x += location.x - placer.scroll_offset().x as f32;
         pos.y += location.y - placer.scroll_offset().y as f32;
         (pos, placer.layout_data().writing_mode, size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrored_overflow_preserves_both_sides_and_scroll_container_flags() {
+        for is_scroll_container in [false, true] {
+            let original = taffy::ScrollableOverflow::new(
+                taffy::Rect {
+                    left: -96.0,
+                    right: 204.0,
+                    top: -20.0,
+                    bottom: 150.0,
+                },
+                Point { x: false, y: false },
+            );
+            let size = Size {
+                width: 100.0,
+                height: 80.0,
+            };
+            let axes = Point { x: true, y: true };
+            let mirrored = mirror_overflow(original, size, axes, is_scroll_container);
+            assert_eq!(
+                mirrored.rect(),
+                taffy::Rect {
+                    left: -104.0,
+                    right: 196.0,
+                    top: -70.0,
+                    bottom: 100.0
+                }
+            );
+            assert_eq!(
+                mirrored.is_reversed(),
+                Point {
+                    x: is_scroll_container,
+                    y: is_scroll_container
+                }
+            );
+            assert_eq!(
+                mirror_overflow(mirrored, size, axes, is_scroll_container),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn empty_overflow_remains_without_scrollable_extent_when_mirrored() {
+        let size = Size {
+            width: 100.0,
+            height: 80.0,
+        };
+        let overflow = mirror_overflow(
+            taffy::ScrollableOverflow::ZERO,
+            size,
+            Point { x: true, y: true },
+            true,
+        );
+        let layout = Layout {
+            size,
+            scrollable_overflow_rect: overflow,
+            ..Layout::new()
+        };
+        assert_eq!((layout.scroll_width(), layout.scroll_height()), (0.0, 0.0));
     }
 }

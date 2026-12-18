@@ -398,13 +398,8 @@ pub(crate) fn stroke_text_with_overflow<'a>(
                 .count();
             stack.truncate(shared);
             for &node_id in &path_scratch[shared..] {
-                let entry = resolve_decoration_entry(
-                    doc,
-                    node_id,
-                    inline_root_id,
-                    stack.last(),
-                    scale,
-                );
+                let entry =
+                    resolve_decoration_entry(doc, node_id, inline_root_id, stack.last(), scale);
                 stack.push(entry);
             }
 
@@ -961,7 +956,14 @@ mod tests {
         let mut recorder = GlyphTransformRecorder(Vec::new());
         for line in layout.lines() {
             for run in glyph_runs(&line) {
-                draw_glyph_run(&mut recorder, &run, Color::BLACK, Affine::IDENTITY, None, true);
+                draw_glyph_run(
+                    &mut recorder,
+                    &run,
+                    Color::BLACK,
+                    Affine::IDENTITY,
+                    None,
+                    true,
+                );
             }
         }
 

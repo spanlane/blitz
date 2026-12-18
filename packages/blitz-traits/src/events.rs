@@ -105,6 +105,8 @@ pub enum UiEventData {
     DragLeave(BlitzDragEvent),
     /// A drag has been dropped on the document
     Drop(BlitzDragEvent),
+    WindowFocus,
+    WindowBlur,
 }
 impl UiEventData {
     pub fn discriminant(&self) -> u8 {
@@ -230,9 +232,6 @@ pub enum DomEventKind {
     FocusIn,
     FocusOut,
 
-    Load,
-    Error,
-
     DragEnter,
     DragOver,
     DragLeave,
@@ -252,13 +251,25 @@ pub enum DomEventKind {
 
     AppleStandardKeybinding,
     Select,
-    ViewportResize,
+    WindowResize,
     Copy,
     Cut,
     Paste,
     Reset,
+    CompositionStart,
+    CompositionUpdate,
+    CompositionEnd,
+    SelectStart,
+    WindowFocus,
+    WindowBlur,
+    SelectionChange,
+    Load,
+    Error,
 }
 impl DomEventKind {
+    /// Number of variants in [`DomEventKind`].
+    pub const COUNT: usize = Self::Error as usize + 1;
+
     pub fn discriminant(self) -> u8 {
         self as u8
     }
@@ -295,7 +306,7 @@ impl FromStr for DomEventKind {
             "scrollend" => Ok(Self::ScrollEnd),
             "wheel" => Ok(Self::Wheel),
             "resize" => Ok(Self::Resize),
-            "viewportresize" => Ok(Self::ViewportResize),
+            "windowresize" => Ok(Self::WindowResize),
 
             "click" => Ok(Self::Click),
             "auxclick" => Ok(Self::AuxClick),
@@ -312,14 +323,19 @@ impl FromStr for DomEventKind {
             "input" => Ok(Self::Input),
             "change" => Ok(Self::Change),
             "select" => Ok(Self::Select),
+            "selectstart" => Ok(Self::SelectStart),
+            "windowfocus" => Ok(Self::WindowFocus),
+            "windowblur" => Ok(Self::WindowBlur),
+            "selectionchange" => Ok(Self::SelectionChange),
             "composition" => Ok(Self::Ime),
+            "compositionstart" => Ok(Self::CompositionStart),
+            "compositionupdate" => Ok(Self::CompositionUpdate),
+            "compositionend" => Ok(Self::CompositionEnd),
 
             "focus" => Ok(Self::Focus),
             "blur" => Ok(Self::Blur),
             "focusin" => Ok(Self::FocusIn),
             "focusout" => Ok(Self::FocusOut),
-            "load" => Ok(Self::Load),
-            "error" => Ok(Self::Error),
             "dragenter" => Ok(Self::DragEnter),
             "dragover" => Ok(Self::DragOver),
             "dragleave" => Ok(Self::DragLeave),
@@ -337,6 +353,8 @@ impl FromStr for DomEventKind {
 
             "submit" => Ok(Self::Submit),
             "reset" => Ok(Self::Reset),
+            "load" => Ok(Self::Load),
+            "error" => Ok(Self::Error),
             _ => Err(()),
         }
     }
@@ -395,9 +413,6 @@ pub enum DomEventData {
     FocusIn(BlitzFocusEvent),
     FocusOut(BlitzFocusEvent),
 
-    Load,
-    Error,
-
     DragEnter(BlitzDragEvent),
     DragOver(BlitzDragEvent),
     DragLeave(BlitzDragEvent),
@@ -417,11 +432,20 @@ pub enum DomEventData {
 
     AppleStandardKeybinding(SmolStr),
     Select(BlitzSelectEvent),
-    ViewportResize(BlitzViewportResizeEvent),
+    WindowResize(BlitzWindowResizeEvent),
     Copy(BlitzClipboardEvent),
     Cut(BlitzClipboardEvent),
     Paste(BlitzClipboardEvent),
     Reset(BlitzResetEvent),
+    CompositionStart(BlitzCompositionEvent),
+    CompositionUpdate(BlitzCompositionEvent),
+    CompositionEnd(BlitzCompositionEvent),
+    SelectStart,
+    WindowFocus,
+    WindowBlur,
+    SelectionChange,
+    Load,
+    Error,
 }
 impl DomEventData {
     pub fn discriminant(&self) -> u8 {
@@ -464,7 +488,7 @@ impl DomEventData {
             Self::ScrollEnd { .. } => "scrollend",
             Self::Wheel { .. } => "wheel",
             Self::Resize { .. } => "resize",
-            Self::ViewportResize { .. } => "viewportresize",
+            Self::WindowResize { .. } => "windowresize",
 
             Self::Click { .. } => "click",
             Self::AuxClick { .. } => "auxclick",
@@ -481,15 +505,19 @@ impl DomEventData {
             Self::Input { .. } => "input",
             Self::Change { .. } => "change",
             Self::Select { .. } => "select",
+            Self::SelectStart => "selectstart",
+            Self::WindowFocus => "windowfocus",
+            Self::WindowBlur => "windowblur",
+            Self::SelectionChange => "selectionchange",
             Self::Ime { .. } => "composition",
+            Self::CompositionStart { .. } => "compositionstart",
+            Self::CompositionUpdate { .. } => "compositionupdate",
+            Self::CompositionEnd { .. } => "compositionend",
 
             Self::Focus { .. } => "focus",
             Self::Blur { .. } => "blur",
             Self::FocusIn { .. } => "focusin",
             Self::FocusOut { .. } => "focusout",
-
-            Self::Load => "load",
-            Self::Error => "error",
 
             Self::DragEnter { .. } => "dragenter",
             Self::DragOver { .. } => "dragover",
@@ -508,6 +536,8 @@ impl DomEventData {
 
             Self::Submit { .. } => "submit",
             Self::Reset { .. } => "reset",
+            Self::Load => "load",
+            Self::Error => "error",
 
             Self::AppleStandardKeybinding { .. } => "applekeybinding",
         }
@@ -543,7 +573,7 @@ impl DomEventData {
             Self::ScrollEnd { .. } => DomEventKind::ScrollEnd,
             Self::Wheel { .. } => DomEventKind::Wheel,
             Self::Resize { .. } => DomEventKind::Resize,
-            Self::ViewportResize { .. } => DomEventKind::ViewportResize,
+            Self::WindowResize { .. } => DomEventKind::WindowResize,
 
             Self::Click { .. } => DomEventKind::Click,
             Self::AuxClick { .. } => DomEventKind::AuxClick,
@@ -560,15 +590,19 @@ impl DomEventData {
             Self::Input { .. } => DomEventKind::Input,
             Self::Change { .. } => DomEventKind::Change,
             Self::Select { .. } => DomEventKind::Select,
+            Self::SelectStart => DomEventKind::SelectStart,
+            Self::WindowFocus => DomEventKind::WindowFocus,
+            Self::WindowBlur => DomEventKind::WindowBlur,
+            Self::SelectionChange => DomEventKind::SelectionChange,
             Self::Ime { .. } => DomEventKind::Ime,
+            Self::CompositionStart { .. } => DomEventKind::CompositionStart,
+            Self::CompositionUpdate { .. } => DomEventKind::CompositionUpdate,
+            Self::CompositionEnd { .. } => DomEventKind::CompositionEnd,
 
             Self::Focus { .. } => DomEventKind::Focus,
             Self::Blur { .. } => DomEventKind::Blur,
             Self::FocusIn { .. } => DomEventKind::FocusIn,
             Self::FocusOut { .. } => DomEventKind::FocusOut,
-
-            Self::Load => DomEventKind::Load,
-            Self::Error => DomEventKind::Error,
 
             Self::DragEnter { .. } => DomEventKind::DragEnter,
             Self::DragOver { .. } => DomEventKind::DragOver,
@@ -587,6 +621,8 @@ impl DomEventData {
 
             Self::Submit { .. } => DomEventKind::Submit,
             Self::Reset { .. } => DomEventKind::Reset,
+            Self::Load => DomEventKind::Load,
+            Self::Error => DomEventKind::Error,
 
             Self::AppleStandardKeybinding { .. } => DomEventKind::AppleStandardKeybinding,
         }
@@ -622,7 +658,7 @@ impl DomEventData {
             Self::ScrollEnd { .. } => false,
             Self::Wheel { .. } => true,
             Self::Resize { .. } => false,
-            Self::ViewportResize { .. } => false,
+            Self::WindowResize { .. } => false,
 
             Self::Click { .. } => true,
             Self::AuxClick { .. } => true,
@@ -634,18 +670,19 @@ impl DomEventData {
             Self::KeyPress { .. } => true,
             Self::Ime { .. } => true,
             Self::BeforeInput(event) => !event.is_composing,
+            Self::CompositionStart { .. } => true,
+            Self::CompositionUpdate { .. } | Self::CompositionEnd { .. } => false,
             Self::Copy(_) | Self::Cut(_) | Self::Paste(_) => true,
             Self::Input { .. } => false,
             Self::Change { .. } => false,
             Self::Select { .. } => false,
+            Self::SelectStart => true,
+            Self::WindowFocus | Self::WindowBlur | Self::SelectionChange => false,
 
             Self::Focus { .. } => false,
             Self::Blur { .. } => false,
             Self::FocusIn { .. } => false,
             Self::FocusOut { .. } => false,
-
-            Self::Load => false,
-            Self::Error => false,
 
             Self::DragEnter { .. } => true,
             Self::DragOver { .. } => true,
@@ -664,6 +701,7 @@ impl DomEventData {
 
             Self::Submit { .. } => true,
             Self::Reset { .. } => true,
+            Self::Load | Self::Error => false,
 
             Self::AppleStandardKeybinding { .. } => true,
         }
@@ -699,7 +737,7 @@ impl DomEventData {
             Self::ScrollEnd { .. } => false,
             Self::Wheel { .. } => true,
             Self::Resize { .. } => false,
-            Self::ViewportResize { .. } => false,
+            Self::WindowResize { .. } => false,
 
             Self::Click { .. } => true,
             Self::AuxClick { .. } => true,
@@ -711,18 +749,20 @@ impl DomEventData {
             Self::KeyPress { .. } => true,
             Self::Ime { .. } => true,
             Self::BeforeInput { .. } => true,
+            Self::CompositionStart { .. }
+            | Self::CompositionUpdate { .. }
+            | Self::CompositionEnd { .. } => true,
             Self::Copy(_) | Self::Cut(_) | Self::Paste(_) => true,
             Self::Input { .. } => true,
             Self::Change { .. } => true,
             Self::Select { .. } => true,
+            Self::SelectStart => true,
+            Self::WindowFocus | Self::WindowBlur | Self::SelectionChange => false,
 
             Self::Focus { .. } => false,
             Self::Blur { .. } => false,
             Self::FocusIn { .. } => true,
             Self::FocusOut { .. } => true,
-
-            Self::Load => false,
-            Self::Error => false,
 
             Self::DragEnter { .. } => true,
             Self::DragOver { .. } => true,
@@ -741,6 +781,7 @@ impl DomEventData {
 
             Self::Submit { .. } => true,
             Self::Reset { .. } => true,
+            Self::Load | Self::Error => false,
 
             Self::AppleStandardKeybinding { .. } => false,
         }
@@ -1191,7 +1232,7 @@ pub struct BlitzResizeEvent {
 
 /// The new inner viewport size in CSS pixels, including the effect of page zoom.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BlitzViewportResizeEvent {
+pub struct BlitzWindowResizeEvent {
     pub width: f32,
     pub height: f32,
 }
@@ -1427,6 +1468,11 @@ pub struct BlitzBeforeInputEvent {
 #[derive(Clone, Debug)]
 pub struct BlitzInputEvent {
     pub value: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlitzCompositionEvent {
+    pub data: SmolStr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
