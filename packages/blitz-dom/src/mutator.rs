@@ -905,6 +905,7 @@ impl DocumentMutator<'_> {
                 *attr,
                 local_name!("type")
                     | local_name!("value")
+                    | local_name!("placeholder")
                     | local_name!("checked")
                     | local_name!("selected")
                     | local_name!("label")
@@ -2134,6 +2135,148 @@ mod test {
                 .raw_text(),
             "Message"
         );
+    }
+
+    #[test]
+    fn input_and_textarea_placeholder_updates_dynamically_and_preserves_typed_text() {
+        let (mut document, ids) = styled_document(
+            "input::placeholder, textarea::placeholder { color: rgb(0, 128, 255) }",
+            &[("input", &[]), ("textarea", &[])],
+        );
+        let (input_id, textarea_id) = (ids[0], ids[1]);
+
+        let placeholder_text = |doc: &BaseDocument, id: NodeId| -> Option<String> {
+            doc.get_node(id)
+                .and_then(|node| node.element_data())
+                .and_then(|element| element.text_input_data())
+                .expect("a text input")
+                .placeholder
+                .as_ref()
+                .map(|placeholder| {
+                    assert!(placeholder.editor.try_layout().is_some());
+                    placeholder.editor.raw_text().to_string()
+                })
+        };
+
+        let typed_text = |doc: &BaseDocument, id: NodeId| -> String {
+            doc.get_node(id)
+                .and_then(|node| node.element_data())
+                .and_then(|element| element.text_input_data())
+                .expect("a text input")
+                .editor
+                .raw_text()
+                .to_string()
+        };
+
+        // Initially absent -> None
+        assert_eq!(placeholder_text(&document, input_id), None);
+        assert_eq!(placeholder_text(&document, textarea_id), None);
+
+        // Dynamic set_attribute from absent
+        {
+            let mut mutator = document.mutate();
+            mutator.set_attribute(input_id, qual_name!("placeholder"), "First hint");
+            mutator.set_attribute(textarea_id, qual_name!("placeholder"), "First notes");
+        }
+        document.resolve_at_frame_time();
+        assert_eq!(
+            placeholder_text(&document, input_id).as_deref(),
+            Some("First hint")
+        );
+        assert_eq!(
+            placeholder_text(&document, textarea_id).as_deref(),
+            Some("First notes")
+        );
+
+        // Update to new text
+        {
+            let mut mutator = document.mutate();
+            mutator.set_attribute(input_id, qual_name!("placeholder"), "Updated hint");
+            mutator.set_attribute(textarea_id, qual_name!("placeholder"), "Updated notes");
+        }
+        document.resolve_at_frame_time();
+        assert_eq!(
+            placeholder_text(&document, input_id).as_deref(),
+            Some("Updated hint")
+        );
+        assert_eq!(
+            placeholder_text(&document, textarea_id).as_deref(),
+            Some("Updated notes")
+        );
+
+        // Setting empty string "" clears placeholder to None
+        {
+            let mut mutator = document.mutate();
+            mutator.set_attribute(input_id, qual_name!("placeholder"), "");
+            mutator.set_attribute(textarea_id, qual_name!("placeholder"), "");
+        }
+        document.resolve_at_frame_time();
+        assert_eq!(placeholder_text(&document, input_id), None);
+        assert_eq!(placeholder_text(&document, textarea_id), None);
+
+        // Re-setting non-empty restores placeholder
+        {
+            let mut mutator = document.mutate();
+            mutator.set_attribute(input_id, qual_name!("placeholder"), "Restored hint");
+            mutator.set_attribute(textarea_id, qual_name!("placeholder"), "Restored notes");
+        }
+        document.resolve_at_frame_time();
+        assert_eq!(
+            placeholder_text(&document, input_id).as_deref(),
+            Some("Restored hint")
+        );
+        assert_eq!(
+            placeholder_text(&document, textarea_id).as_deref(),
+            Some("Restored notes")
+        );
+
+        // clear_attribute clears placeholder to None
+        {
+            let mut mutator = document.mutate();
+            mutator.clear_attribute(input_id, qual_name!("placeholder"));
+            mutator.clear_attribute(textarea_id, qual_name!("placeholder"));
+        }
+        document.resolve_at_frame_time();
+        assert_eq!(placeholder_text(&document, input_id), None);
+        assert_eq!(placeholder_text(&document, textarea_id), None);
+
+        // Existing typed text in editor is preserved across placeholder mutations
+        document.with_text_input(input_id, |mut driver| {
+            driver.insert_or_replace_selection("Typed input");
+        });
+        document.with_text_input(textarea_id, |mut driver| {
+            driver.insert_or_replace_selection("Typed textarea");
+        });
+        assert_eq!(typed_text(&document, input_id), "Typed input");
+        assert_eq!(typed_text(&document, textarea_id), "Typed textarea");
+
+        {
+            let mut mutator = document.mutate();
+            mutator.set_attribute(input_id, qual_name!("placeholder"), "New hint");
+            mutator.set_attribute(textarea_id, qual_name!("placeholder"), "New notes");
+        }
+        document.resolve_at_frame_time();
+        assert_eq!(
+            placeholder_text(&document, input_id).as_deref(),
+            Some("New hint")
+        );
+        assert_eq!(
+            placeholder_text(&document, textarea_id).as_deref(),
+            Some("New notes")
+        );
+        assert_eq!(typed_text(&document, input_id), "Typed input");
+        assert_eq!(typed_text(&document, textarea_id), "Typed textarea");
+
+        {
+            let mut mutator = document.mutate();
+            mutator.clear_attribute(input_id, qual_name!("placeholder"));
+            mutator.clear_attribute(textarea_id, qual_name!("placeholder"));
+        }
+        document.resolve_at_frame_time();
+        assert_eq!(placeholder_text(&document, input_id), None);
+        assert_eq!(placeholder_text(&document, textarea_id), None);
+        assert_eq!(typed_text(&document, input_id), "Typed input");
+        assert_eq!(typed_text(&document, textarea_id), "Typed textarea");
     }
 
     #[test]

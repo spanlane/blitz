@@ -3981,7 +3981,7 @@ impl BaseDocument {
     /// Resolve `node`'s local 2D CSS transform in CSS pixels (unscaled), if any.
     fn node_local_2d_transform(node: &Node) -> Option<kurbo::Affine> {
         let styles = node.primary_styles()?;
-        let size = node.final_layout().size;
+        let size = node.unrounded_layout().size;
         let reference_box = euclid::default::Rect::new(
             euclid::default::Point2D::new(
                 style::values::computed::CSSPixelLength::new(0.0),
@@ -4013,7 +4013,7 @@ impl BaseDocument {
             if let Some(local_transform) = Self::node_local_2d_transform(current) {
                 transform = local_transform * transform;
             }
-            let loc = current.final_layout().location;
+            let loc = current.unrounded_layout().location;
             transform = kurbo::Affine::translate((loc.x as f64, loc.y as f64)) * transform;
 
             let cb_id = current.containing_block();
@@ -4069,10 +4069,10 @@ impl BaseDocument {
             );
             let bbox = transform.transform_rect_bbox(local);
             BoundingRect {
-                x: bbox.x0,
-                y: bbox.y0,
-                width: bbox.width(),
-                height: bbox.height(),
+                x: snap_to_layout_unit(bbox.x0),
+                y: snap_to_layout_unit(bbox.y0),
+                width: snap_to_layout_unit(bbox.width()),
+                height: snap_to_layout_unit(bbox.height()),
             }
         }))
     }
@@ -4084,7 +4084,7 @@ impl BaseDocument {
     ) -> Option<BoundingRect> {
         let inline_root = node.inline_root_ancestor()?;
         let transform = self.node_transform_to_coord_space(inline_root.id, viewport_relative)?;
-        let root_layout = inline_root.final_layout();
+        let root_layout = inline_root.unrounded_layout();
         let inset = root_layout.padding + root_layout.border;
         let block_offset = inline_root
             .element_data()
@@ -4096,10 +4096,10 @@ impl BaseDocument {
         let local_origin = kurbo::Rect::new(origin_x, origin_y, origin_x, origin_y);
         let bbox = transform.transform_rect_bbox(local_origin);
         Some(BoundingRect {
-            x: bbox.x0,
-            y: bbox.y0,
-            width: bbox.width(),
-            height: bbox.height(),
+            x: snap_to_layout_unit(bbox.x0),
+            y: snap_to_layout_unit(bbox.y0),
+            width: snap_to_layout_unit(bbox.width()),
+            height: snap_to_layout_unit(bbox.height()),
         })
     }
 
@@ -4118,15 +4118,15 @@ impl BaseDocument {
             }
         }
 
-        let size = node.final_layout().size;
+        let size = node.unrounded_layout().size;
         let local_rect = kurbo::Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
         let transform = self.node_transform_to_coord_space(node_id, viewport_relative)?;
         let bbox = transform.transform_rect_bbox(local_rect);
         Some(BoundingRect {
-            x: bbox.x0,
-            y: bbox.y0,
-            width: bbox.width(),
-            height: bbox.height(),
+            x: snap_to_layout_unit(bbox.x0),
+            y: snap_to_layout_unit(bbox.y0),
+            width: snap_to_layout_unit(bbox.width()),
+            height: snap_to_layout_unit(bbox.height()),
         })
     }
 
@@ -7417,5 +7417,85 @@ mod redirected_image_tests {
             .expect("expected DomEventData::Error to be queued");
         assert_eq!(err_event.target, img);
         assert!(matches!(err_event.data, DomEventData::Error));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Attribute, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+
+    #[test]
+    fn transformed_border_box_width_invariant_across_fractional_x_at_hidpi_scale() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 2.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![Attribute {
+                name: qual_name!("style"),
+                value: "margin: 0; width: 800px; height: 600px;".to_string(),
+            }],
+        );
+        let target = mutator.create_element(
+            qual_name!("div", html),
+            vec![Attribute {
+                name: qual_name!("style"),
+                value:
+                    "position: absolute; left: 10.0px; top: 20.0px; width: 100.3px; height: 24.7px;"
+                        .to_string(),
+            }],
+        );
+        mutator.append_children(body, &[target]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+
+        let expected_width = snap_to_layout_unit(100.3);
+        let expected_height = snap_to_layout_unit(24.7);
+
+        for left in [10.0_f64, 10.2, 10.4, 10.6, 10.8] {
+            {
+                let mut mutator = doc.mutate();
+                mutator.set_attribute(
+                    target,
+                    qual_name!("style"),
+                    &format!(
+                        "position: absolute; left: {left}px; top: 20.0px; width: 100.3px; height: 24.7px;"
+                    ),
+                );
+            }
+            doc.resolve_at_frame_time();
+
+            let client_rect = doc
+                .bounding_client_rect(target)
+                .expect("bounding_client_rect");
+            let page_rect = doc
+                .transformed_border_box_in_page(target)
+                .expect("transformed_border_box_in_page");
+
+            assert_eq!(
+                client_rect.width, expected_width,
+                "bounding_client_rect width oscillated at left={left}px"
+            );
+            assert_eq!(
+                client_rect.height, expected_height,
+                "bounding_client_rect height oscillated at left={left}px"
+            );
+            assert_eq!(
+                page_rect.width, expected_width,
+                "transformed_border_box_in_page width oscillated at left={left}px"
+            );
+            assert_eq!(
+                page_rect.height, expected_height,
+                "transformed_border_box_in_page height oscillated at left={left}px"
+            );
+        }
     }
 }
