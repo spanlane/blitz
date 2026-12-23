@@ -376,6 +376,25 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if self.root_element_id == Some(node.id) {
             return BlitzPoint { x: false, y: false };
         }
+        // For `<fieldset>`, `overflow` clipping applies to its anonymous fieldset-content
+        // box rather than the outer `<fieldset>` box (unless `contain: paint` is set).
+        if node.is_html_fieldset() {
+            let contain_paint = node.has_paint_containment();
+            return BlitzPoint {
+                x: contain_paint,
+                y: contain_paint,
+            };
+        }
+        if node.flags.is_fieldset_content() {
+            let Some(parent_styles) = node.fieldset_parent_styles() else {
+                return BlitzPoint { x: false, y: false };
+            };
+            let box_style = parent_styles.get_box();
+            return BlitzPoint {
+                x: !matches!(box_style.overflow_x, Overflow::Visible),
+                y: !matches!(box_style.overflow_y, Overflow::Visible),
+            };
+        }
         let box_style = styles.get_box();
         let contain_paint = node.has_paint_containment();
         let element = node.element_data();
