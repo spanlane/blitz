@@ -1459,7 +1459,19 @@ impl Node {
         if style.get_effects().mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal {
             return true;
         }
-        // TODO: contain
+
+        if style
+            .clone_contain()
+            .contains(style::values::computed::Contain::PAINT)
+        {
+            let display = style.clone_display();
+            if !display.is_inline_flow()
+                && !(display.outside() == DisplayOutside::InternalTable
+                    && display.inside() != DisplayInside::TableCell)
+            {
+                return true;
+            }
+        }
 
         false
     }
