@@ -147,6 +147,7 @@ impl DocumentMutator<'_> {
                         .is_some(),
                     disabled: self.doc.option_disabled(option),
                     value: self.doc.option_value(option),
+                    label: self.doc.option_label(option),
                 })
                 .collect();
             let previous = &node.element_data().unwrap().special_data;
@@ -157,6 +158,9 @@ impl DocumentMutator<'_> {
                         && old.disabled == new.disabled
                         && (value.is_none() || old.value == new.value)
                 }));
+            let options_labels_changed = !matches!(previous, SpecialElementData::Select(data)
+            if data.options.len() == options.len()
+                && data.options.iter().zip(&options).all(|(old, new)| old.label == new.label));
             let selected = if changed {
                 if let Some(value) = &value {
                     options
@@ -203,7 +207,7 @@ impl DocumentMutator<'_> {
                     options,
                     value,
                 });
-            if label_changed {
+            if label_changed || options_labels_changed {
                 self.doc.nodes[id].insert_damage(ALL_DAMAGE);
                 self.doc.nodes[id].mark_ancestors_dirty();
             }

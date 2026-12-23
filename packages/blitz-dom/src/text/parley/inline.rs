@@ -47,6 +47,8 @@ pub struct TextLayout {
     /// Active `line-clamp` / `-webkit-line-clamp` truncation for this inline
     /// root (only `Some` when the layout exceeds the line limit).
     pub line_clamp: Option<Box<crate::text_overflow::LineClampLayout<TextBrush>>>,
+    /// Maximum intrinsic width (in CSS px) across all `<option>` labels of a `<select>` element.
+    pub(crate) select_max_option_width: Option<f32>,
 }
 
 /// See [`TextLayout::performed`].

@@ -553,6 +553,45 @@ impl Node {
         )
     }
 
+    /// Width (in CSS px) reserved at the inline-end of a `<select>` content box for its dropdown
+    /// chevron. Returns `0.0` when `appearance: none` is set or styles are unavailable.
+    pub fn select_arrow_slot_width(&self) -> f32 {
+        let Some(styles) = self.primary_styles() else {
+            return 0.0;
+        };
+        if styles.slow_clone_appearance() == style::values::specified::Appearance::None {
+            return 0.0;
+        }
+        let font_size = styles.get_font().slow_clone_font_size().used_size().px();
+        (font_size * 1.1).ceil().max(16.0)
+    }
+
+    /// Vertical centering offset (in CSS px) for a `<select>` label inside `content_box_height`.
+    pub(crate) fn select_v_centering_offset_for_layout(
+        text_layout: &crate::node::TextLayout,
+        content_box_height: f32,
+    ) -> f32 {
+        let scale = text_layout.layout.scale();
+        if scale <= 0.0 {
+            return 0.0;
+        }
+        ((content_box_height - text_layout.layout.height() / scale) / 2.0).max(0.0)
+    }
+
+    /// Vertical centering offset (in CSS px) for a `<select>` label using the node's final layout.
+    pub fn select_v_centering_offset(&self) -> f64 {
+        let Some(text_layout) = self
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_deref())
+        else {
+            return 0.0;
+        };
+        f64::from(Self::select_v_centering_offset_for_layout(
+            text_layout,
+            self.final_layout().content_box_height(),
+        ))
+    }
+
     /// For an anonymous fieldset-content box (`NodeFlags::IS_FIELDSET_CONTENT`), returns
     /// its owning `<fieldset>` parent's computed styles.
     pub fn fieldset_parent_styles(&self) -> Option<ComputedStyleRef<'_>> {

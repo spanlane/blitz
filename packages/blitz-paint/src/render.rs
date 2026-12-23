@@ -877,17 +877,59 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 cx.draw_sub_document(scene);
                                 cx.draw_input(scene);
                                 cx.draw_text_input_text(scene, content_position);
-                                self.layer_manager.maybe_with_layer(
-                                    scene,
-                                    is_select,
-                                    BlendMode::default(),
-                                    1.0,
-                                    cx.transform,
-                                    &cx.frame.content_box_path(),
-                                    None,
-                                    None,
-                                    |scene| cx.draw_inline_layout(scene, content_position),
-                                );
+                                if is_select {
+                                    let mut select_content_position = content_position;
+                                    select_content_position.y += node.select_v_centering_offset();
+                                    let arrow_slot = node.select_arrow_slot_width();
+                                    if arrow_slot > 0.0 {
+                                        let arrow_slot_px = arrow_slot as f64 * self.scale;
+                                        let is_rtl = styles.clone_direction() == Direction::Rtl;
+                                        let mut clip_rect = cx.frame.content_box();
+                                        if is_rtl {
+                                            clip_rect.x0 =
+                                                (clip_rect.x0 + arrow_slot_px).min(clip_rect.x1);
+                                            select_content_position.x += arrow_slot as f64;
+                                        } else {
+                                            clip_rect.x1 =
+                                                (clip_rect.x1 - arrow_slot_px).max(clip_rect.x0);
+                                        }
+                                        self.layer_manager.maybe_with_layer(
+                                            scene,
+                                            true,
+                                            BlendMode::default(),
+                                            1.0,
+                                            cx.transform,
+                                            &clip_rect,
+                                            None,
+                                            None,
+                                            |scene| {
+                                                cx.draw_inline_layout(
+                                                    scene,
+                                                    select_content_position,
+                                                )
+                                            },
+                                        );
+                                    } else {
+                                        self.layer_manager.maybe_with_layer(
+                                            scene,
+                                            true,
+                                            BlendMode::default(),
+                                            1.0,
+                                            cx.transform,
+                                            &cx.frame.content_box_path(),
+                                            None,
+                                            None,
+                                            |scene| {
+                                                cx.draw_inline_layout(
+                                                    scene,
+                                                    select_content_position,
+                                                )
+                                            },
+                                        );
+                                    }
+                                } else {
+                                    cx.draw_inline_layout(scene, content_position);
+                                }
                                 cx.draw_marker(scene, content_position);
                                 cx.draw_children(scene, cx.transform, child_clip_rect);
                             },

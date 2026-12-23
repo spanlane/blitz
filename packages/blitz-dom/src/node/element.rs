@@ -413,6 +413,7 @@ pub struct SelectOptionSnapshot {
     pub(crate) selected: bool,
     pub(crate) disabled: bool,
     pub(crate) value: String,
+    pub(crate) label: String,
 }
 
 impl Clone for SpecialElementData {

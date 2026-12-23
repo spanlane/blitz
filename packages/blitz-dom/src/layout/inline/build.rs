@@ -154,13 +154,13 @@ pub(crate) fn build_inline_layout_into(
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
         });
-    let select_label = root_node
+    let select_data = root_node
         .element_data()
         .and_then(|el| match &el.special_data {
-            crate::node::SpecialElementData::Select(data) => Some(data.label.as_str()),
+            crate::node::SpecialElementData::Select(data) => Some(data),
             _ => None,
         });
-    if select_label.is_some() {
+    if select_data.is_some() {
         parley_style.white_space_collapse = WhiteSpaceCollapse::Preserve;
     }
     let root_unrestricted = uses_unrestricted_line_break(&parley_style);
@@ -174,6 +174,68 @@ pub(crate) fn build_inline_layout_into(
         .map(|s| stylo_to_parley::case_transform(s))
         .unwrap_or(CaseTransform::NONE);
 
+    let base_direction = root_node_style.as_deref().map(|style| {
+        stylo_to_parley::base_direction(style.clone_direction(), style.clone_unicode_bidi())
+    });
+
+    if let Some(select_data) = select_data {
+        let runs = layout_ctx.style_run_builder(font_ctx, scale, true);
+        let mut builder = InlineBuilder::new(
+            runs,
+            inline_scratch,
+            parley_style.clone(),
+            text_transform.clone(),
+            std::mem::take(&mut text_layout.text),
+        );
+        if let Some(dir) = base_direction {
+            builder.set_base_direction(dir);
+        }
+        builder.push_text(inline_context_root_node_id.as_u64(), &select_data.label);
+        let (text, offset_map) = builder.build_into(&mut text_layout.layout);
+        text_layout.text = text;
+        text_layout.offset_map = offset_map;
+        text_layout.performed = None;
+        text_layout.layout.break_all_lines(None);
+
+        let max_w = if select_data.options.is_empty() {
+            if text_layout.text.is_empty() {
+                0.0
+            } else {
+                (text_layout.layout.width() / scale).ceil()
+            }
+        } else {
+            let mut max_w: f32 = 0.0;
+            let mut scratch_layout = parley::Layout::new();
+            let mut scratch_text = String::new();
+            for option in &select_data.options {
+                if option.label == select_data.label {
+                    max_w = max_w.max(text_layout.layout.width() / scale);
+                    continue;
+                }
+                let runs = layout_ctx.style_run_builder(font_ctx, scale, true);
+                let mut opt_builder = InlineBuilder::new(
+                    runs,
+                    inline_scratch,
+                    parley_style.clone(),
+                    text_transform.clone(),
+                    std::mem::take(&mut scratch_text),
+                );
+                if let Some(dir) = base_direction {
+                    opt_builder.set_base_direction(dir);
+                }
+                opt_builder.push_text(inline_context_root_node_id.as_u64(), &option.label);
+                let (text, _) = opt_builder.build_into(&mut scratch_layout);
+                scratch_text = text;
+                scratch_layout.break_all_lines(None);
+                max_w = max_w.max(scratch_layout.width() / scale);
+            }
+            max_w.ceil()
+        };
+        text_layout.select_max_option_width = Some(max_w);
+        return;
+    }
+
+    text_layout.select_max_option_width = None;
     let runs = layout_ctx.style_run_builder(font_ctx, scale, true);
     let mut builder = InlineBuilder::new(
         runs,
@@ -182,21 +244,8 @@ pub(crate) fn build_inline_layout_into(
         text_transform,
         std::mem::take(&mut text_layout.text),
     );
-    if let Some(style) = root_node_style.as_deref() {
-        builder.set_base_direction(stylo_to_parley::base_direction(
-            style.clone_direction(),
-            style.clone_unicode_bidi(),
-        ));
-    }
-
-    if let Some(label) = select_label {
-        builder.push_text(inline_context_root_node_id.as_u64(), label);
-        let (text, offset_map) = builder.build_into(&mut text_layout.layout);
-        text_layout.text = text;
-        text_layout.offset_map = offset_map;
-        text_layout.performed = None;
-        text_layout.layout.break_all_lines(None);
-        return;
+    if let Some(dir) = base_direction {
+        builder.set_base_direction(dir);
     }
 
     let mut line_break_tracker = LineBreakModeTracker::default();

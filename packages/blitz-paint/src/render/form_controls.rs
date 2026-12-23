@@ -14,10 +14,13 @@ impl ElementCx<'_, '_> {
                 blitz_dom::node::SpecialElementData::Select(_)
             )
         {
-            if self.style.slow_clone_appearance() == style::values::specified::Appearance::None {
+            let arrow_slot = self.node.select_arrow_slot_width();
+            if arrow_slot == 0.0 {
                 return;
             }
-            let frame = self.frame.border_box;
+            let arrow_slot_px = arrow_slot as f64 * self.scale;
+            let padding_box = self.frame.padding_box();
+            let is_rtl = self.style.clone_direction() == style::computed_values::direction::T::Rtl;
             let font_size = self
                 .style
                 .get_font()
@@ -25,8 +28,12 @@ impl ElementCx<'_, '_> {
                 .used_size()
                 .px() as f64;
             let width = font_size * self.scale * 0.3;
-            let x = frame.x1 - 12.0 * self.scale;
-            let y = frame.center().y;
+            let x = if is_rtl {
+                padding_box.x0 + arrow_slot_px / 2.0
+            } else {
+                padding_box.x1 - arrow_slot_px / 2.0
+            };
+            let y = padding_box.center().y;
             let mut path = BezPath::new();
             path.move_to((x - width / 2.0, y - width / 4.0));
             path.line_to((x, y + width / 4.0));

@@ -25,10 +25,16 @@ impl LayoutPassState<'_> {
             .as_ref()
             .unwrap();
         let scale = layout.layout.scale();
-        let width = if containment.contains(Contain::INLINE_SIZE) || layout.text.is_empty() {
+        let arrow_slot = node.select_arrow_slot_width();
+        let selected_width = if layout.text.is_empty() {
             0.0
         } else {
             layout.layout.width() / scale
+        };
+        let width = if containment.contains(Contain::INLINE_SIZE) {
+            arrow_slot
+        } else {
+            layout.select_max_option_width.unwrap_or(selected_width) + arrow_slot
         };
         let height = layout.layout.height() / scale;
         let pb = style
@@ -91,7 +97,10 @@ impl LayoutPassState<'_> {
             .get(0)
             .filter(|_| !style.contain().suppresses_baseline())
         {
-            let baseline = pb.top + line.metrics().baseline / scale;
+            let content_box_height = (output.size.height - pb.vertical_axis_sum()).max(0.0);
+            let v_offset =
+                crate::Node::select_v_centering_offset_for_layout(layout, content_box_height);
+            let baseline = pb.top + v_offset + line.metrics().baseline / scale;
             output.baselines = taffy::Baselines {
                 first: Some(baseline),
                 last: Some(baseline),

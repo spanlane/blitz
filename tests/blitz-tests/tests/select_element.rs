@@ -811,3 +811,172 @@ fn select_controlled_value_attribute_contract() {
     assert_eq!(h.base().selected_option(select), Some(may));
     assert_eq!(rendered_label(&h), "May");
 }
+
+#[test]
+fn select_intrinsic_width_uses_widest_option_and_refreshes_on_unselected_mutation() {
+    let mut h = Harness::from_html(
+        r#"<body style="font:16px sans-serif">
+            <select id="short"><option>May</option></select>
+            <select id="mixed">
+                <option id="opt-short" selected>May</option>
+                <option id="opt-long">September</option>
+            </select>
+        </body>"#,
+    );
+
+    let short_width = h.layout_rect("#short").width;
+    let mixed_width = h.layout_rect("#mixed").width;
+    assert!(
+        mixed_width > short_width,
+        "select with a wider unselected option must size to the widest option ({mixed_width} <= {short_width})"
+    );
+
+    // Selected label text remains the selected option's label.
+    let mixed = h.node("#mixed");
+    let opt_short = h.node("#opt-short");
+    let opt_long = h.node("#opt-long");
+    assert_eq!(h.base().selected_option(mixed), Some(opt_short));
+    assert_eq!(
+        h.base()
+            .get_node(mixed)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .text,
+        "May"
+    );
+
+    // Mutating an unselected option's label refreshes intrinsic width without resetting selection.
+    h.base_mut().mutate().set_attribute(
+        opt_long,
+        blitz_dom::qual_name!("label"),
+        "September International Extended",
+    );
+    h.pump();
+
+    assert_eq!(h.base().selected_option(mixed), Some(opt_short));
+    let widened_width = h.layout_rect("#mixed").width;
+    assert!(
+        widened_width > mixed_width,
+        "mutating an unselected option label must refresh select width ({widened_width} <= {mixed_width})"
+    );
+}
+
+#[test]
+fn select_px_padding_reserves_non_overlapping_arrow_slot_and_clip() {
+    use anyrender::render_to_buffer;
+    use anyrender_vello_cpu::VelloCpuImageRenderer;
+    use blitz_paint::paint_scene;
+
+    // `padding: 0 8px` (equivalent to Tailwind `px-2`), default `appearance: auto`,
+    // narrow explicit width so the label overflows and must clip before the arrow slot.
+    let mut h = Harness::from_html_with(
+        r#"<body style="margin:20px;background:white">
+            <select id="s" style="font:16px sans-serif;color:red;border:1px solid blue;background:white;padding:0 8px;width:80px;height:32px">
+                <option>MMMMMMMMMMMMMMMMMMMM</option>
+            </select>
+            <select id="auto-w" style="font:16px sans-serif;padding:0 8px;border:1px solid blue">
+                <option>May</option>
+            </select>
+            <select id="none-w" style="appearance:none;font:16px sans-serif;padding:0 8px;border:1px solid blue">
+                <option>May</option>
+            </select>
+        </body>"#,
+        HarnessOptions {
+            width: 240,
+            height: 120,
+            ..Default::default()
+        },
+    );
+
+    let s = h.node("#s");
+    let arrow_slot = h.base().get_node(s).unwrap().select_arrow_slot_width();
+    assert!(
+        (arrow_slot - (16.0_f32 * 1.1).ceil()).abs() < 0.01,
+        "expected arrow slot ~(16 * 1.1).ceil(), got {arrow_slot}"
+    );
+    let none_w = h.node("#none-w");
+    assert_eq!(
+        h.base().get_node(none_w).unwrap().select_arrow_slot_width(),
+        0.0
+    );
+    assert!(
+        h.layout_rect("#auto-w").width > h.layout_rect("#none-w").width,
+        "appearance:auto select must reserve arrow slot width even under px-2 padding"
+    );
+
+    // Border box of `#s` is x=[20..100], border=1px, padding-right=8px => content_box.x1 = 91.
+    // Shrinking by arrow_slot (17.6px) clips red label pixels at x <= 73.4.
+    let buffer = render_to_buffer::<VelloCpuImageRenderer, _>(
+        |scene| paint_scene(scene, &mut h.base_mut(), 1.0, 240, 120, 0, 0),
+        240,
+        120,
+    );
+    // Label text is red; chevron is also red (uses `color`), centered at padding_box.x1 - arrow_slot/2 = 99 - 8.8 = 90.2.
+    // Check there is a clean white gap between clipped label end (~73.4) and chevron left edge (~87.8): x in 75..85.
+    let mut label_red_pixels = 0;
+    let mut gap_red_pixels = 0;
+    let mut chevron_red_pixels = 0;
+    for y in 21..51 {
+        for x in 29..99 {
+            let idx = (y * 240 + x) * 4;
+            let pixel = &buffer[idx..idx + 4];
+            if pixel[0] > 160 && pixel[1] < 100 && pixel[2] < 100 {
+                if x < 74 {
+                    label_red_pixels += 1;
+                } else if (75..85).contains(&x) {
+                    gap_red_pixels += 1;
+                } else if x >= 85 {
+                    chevron_red_pixels += 1;
+                }
+            }
+        }
+    }
+    assert!(label_red_pixels > 0, "expected label pixels inside clip");
+    assert_eq!(
+        gap_red_pixels, 0,
+        "label pixels must be clipped before the arrow slot (found {gap_red_pixels} in gap)"
+    );
+    assert!(
+        chevron_red_pixels > 0,
+        "expected chevron pixels inside the inline-end arrow slot"
+    );
+}
+
+#[test]
+fn select_explicit_height_vertically_centers_label() {
+    let h = Harness::from_html(
+        r#"<body style="font:14px sans-serif">
+            <select id="auto"><option>May</option></select>
+            <select id="h8" style="height:32px;padding:0 8px"><option>May</option></select>
+            <select id="h8-none" style="appearance:none;height:32px;padding:0 8px"><option>May</option></select>
+        </body>"#,
+    );
+
+    let auto_id = h.node("#auto");
+    let h8_id = h.node("#h8");
+    let h8_none_id = h.node("#h8-none");
+    let base = h.base();
+    let auto_offset = base.get_node(auto_id).unwrap().select_v_centering_offset();
+    let h8_offset = base.get_node(h8_id).unwrap().select_v_centering_offset();
+    let h8_none_offset = base
+        .get_node(h8_none_id)
+        .unwrap()
+        .select_v_centering_offset();
+
+    assert!(
+        auto_offset < 0.5,
+        "auto-height select should have near-zero centering offset, got {auto_offset}"
+    );
+    assert!(
+        h8_offset > 3.0,
+        "explicit 32px-tall select must vertically center its label, got offset {h8_offset}"
+    );
+    assert!(
+        (h8_offset - h8_none_offset).abs() < 0.01,
+        "appearance:none select must use the same vertical centering offset ({h8_offset} vs {h8_none_offset})"
+    );
+}
