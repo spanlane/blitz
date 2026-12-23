@@ -26,7 +26,9 @@ use blitz_dom::node::{
     TextNodeData,
 };
 use blitz_dom::text_overflow::{self, Cut};
-use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
+use blitz_dom::{
+    BaseDocument, ElementData, HoistedPaintChild, Node, NodeId, hoisted_child_position, local_name,
+};
 use blitz_traits::devtools::DevtoolSettings;
 use blitz_traits::events::Point as BlitzPoint;
 use parley::PositionedLayoutItem;
@@ -1445,6 +1447,97 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    fn render_hoisted_child(
+        &self,
+        scene: &mut impl PaintScene,
+        hoisted_child: &HoistedPaintChild,
+        parent_style_transform: Affine,
+        mut clip_rect: Rect,
+    ) {
+        let tree = self.node.tree();
+        let Some(child) = tree.get(hoisted_child.node_id) else {
+            return;
+        };
+
+        // Z-order hoisting bypasses intermediate paint ancestors. Replay overflow clips
+        // along the containing-block chain between this stacking-context root and the
+        // hoisted child (matching `Node::hit_hoisted_child`), outer-to-inner.
+        let mut ancestors: SmallVec<[NodeId; 8]> = SmallVec::new();
+        let mut current = child.containing_block();
+        while let Some(id) = current {
+            if id == self.node.id {
+                break;
+            }
+            let Some(ancestor) = tree.get(id) else {
+                break;
+            };
+            ancestors.push(id);
+            current = ancestor.containing_block();
+        }
+
+        let mut pushed_layers = 0usize;
+        for &id in ancestors.iter().rev() {
+            let ancestor = &tree[id];
+            let Some(styles) = ancestor.primary_styles() else {
+                continue;
+            };
+            let clipped_axes = self.clipped_axes(ancestor, &styles);
+            if !clipped_axes.x && !clipped_axes.y {
+                continue;
+            }
+            let position = hoisted_child_position(tree, self.node.id, id);
+            let location = ancestor.final_layout().location;
+            let ancestor_transform = parent_style_transform.pre_translate(Vec2 {
+                x: (position.x + location.x) as f64 * self.scale,
+                y: (position.y + location.y) as f64 * self.scale,
+            });
+            let is_text_input = ancestor
+                .element_data()
+                .and_then(|el| el.text_input_data())
+                .is_some();
+            let frame = create_css_rect(&styles, ancestor.final_layout(), self.scale);
+            let clip = if is_text_input {
+                frame.text_input_clip_shape()
+            } else {
+                overflow_clip_shape(&frame, clipped_axes)
+            };
+            if self.layer_manager.maybe_push_layer(
+                scene,
+                true,
+                BlendMode::default(),
+                1.0,
+                ancestor_transform,
+                &clip,
+                None,
+                None,
+            ) {
+                pushed_layers += 1;
+            }
+            let screen_transform = Affine::translate(Vec2 {
+                x: -self.initial_x,
+                y: -self.initial_y,
+            }) * ancestor_transform;
+            clip_rect =
+                clip_rect.intersect(screen_transform.transform_rect_bbox(clip.bounding_box()));
+        }
+
+        let position = hoisted_child.position(tree, self.node.id);
+        let pos = kurbo::Vec2 {
+            x: position.x as f64 * self.scale,
+            y: position.y as f64 * self.scale,
+        };
+        self.render_node(
+            scene,
+            hoisted_child.node_id,
+            parent_style_transform.pre_translate(pos),
+            clip_rect,
+        );
+
+        for _ in 0..pushed_layers {
+            self.layer_manager.maybe_pop_layer(scene, true);
+        }
+    }
+
     fn draw_children(
         &self,
         scene: &mut impl PaintScene,
@@ -1455,17 +1548,7 @@ impl ElementCx<'_, '_> {
 
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
-                let pos = kurbo::Vec2 {
-                    x: position.x as f64 * self.scale,
-                    y: position.y as f64 * self.scale,
-                };
-                self.render_node(
-                    scene,
-                    hoisted_child.node_id,
-                    parent_style_transform.pre_translate(pos),
-                    clip_rect,
-                );
+                self.render_hoisted_child(scene, hoisted_child, parent_style_transform, clip_rect);
             }
         }
 
@@ -1508,17 +1591,7 @@ impl ElementCx<'_, '_> {
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
-                let pos = kurbo::Vec2 {
-                    x: position.x as f64 * self.scale,
-                    y: position.y as f64 * self.scale,
-                };
-                self.render_node(
-                    scene,
-                    hoisted_child.node_id,
-                    parent_style_transform.pre_translate(pos),
-                    clip_rect,
-                );
+                self.render_hoisted_child(scene, hoisted_child, parent_style_transform, clip_rect);
             }
         }
     }

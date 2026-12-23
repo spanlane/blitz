@@ -56,6 +56,7 @@ mod hit_inline_embedded_box;
 mod hit_test_dropped_nodes;
 mod hit_test_overflow;
 mod hoisted_child_removal;
+mod hoisted_clip_and_contain_paint;
 mod hover_dom_ancestors;
 mod html_parsing;
 mod iframe_link_target;
