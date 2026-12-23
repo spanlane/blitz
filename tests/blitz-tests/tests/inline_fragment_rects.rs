@@ -148,3 +148,110 @@ fn offset_sizes_use_unrounded_border_box() {
         assert_eq!(rect.height.round(), 11.0, "{writing_mode}");
     }
 }
+
+#[test]
+fn transformed_inline_bounds_and_untransformed_offset_rect() {
+    let html = r##"<!DOCTYPE html>
+    <html><head><style>
+        body { margin: 0; font-size: 16px; line-height: 20px; }
+        #wrap { margin-left: 10px; margin-top: 20px; transform: translate(100px, 50px); }
+        #p { margin: 0; }
+    </style></head>
+    <body>
+        <div id="wrap"><p id="p">hello <a id="link" href="#">world</a></p></div>
+    </body></html>"##;
+
+    let mut doc = HtmlDocument::from_html(
+        html,
+        DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            html_parser_provider: Some(Arc::new(HtmlProvider) as _),
+            ..Default::default()
+        },
+    );
+    doc.resolve_at_time_origin();
+
+    let link = node(&doc, "#link");
+    let bounding = doc.bounding_client_rect(link).unwrap();
+    let page_rect = doc.transformed_border_box_in_page(link).unwrap();
+    let client_rects = doc.node_client_rects(link);
+    let offset = doc.offset_rect(link).unwrap();
+
+    assert!(
+        bounding.width > 0.0,
+        "inline link must have non-zero width: {bounding:?}"
+    );
+    assert!(
+        bounding.height > 0.0,
+        "inline link must have non-zero height: {bounding:?}"
+    );
+    assert!(
+        bounding.x >= 110.0,
+        "bounding_client_rect must include ancestor translate(100px, 50px): {bounding:?}"
+    );
+    assert!(
+        (bounding.y - 70.0).abs() < 1.0,
+        "bounding_client_rect y must be margin(20)+translate(50)=70: {bounding:?}"
+    );
+    assert_eq!(page_rect, bounding);
+
+    assert!(!client_rects.is_empty());
+    let union = client_rects
+        .into_iter()
+        .reduce(blitz_dom::BoundingRect::union)
+        .unwrap();
+    assert!((union.x - bounding.x).abs() < 0.01);
+    assert!((union.y - bounding.y).abs() < 0.01);
+    assert!((union.width - bounding.width).abs() < 0.01);
+    assert!((union.height - bounding.height).abs() < 0.01);
+
+    // Per CSSOM View, offset_rect remains untransformed.
+    assert!(
+        offset.x < 100.0,
+        "offset_rect must remain untransformed: {offset:?}"
+    );
+    assert!(
+        (offset.y - 20.0).abs() < 1.0,
+        "offset_rect y must remain untransformed (20px, not 70px): {offset:?}"
+    );
+}
+
+#[test]
+fn empty_inline_span_returns_fallback_at_transformed_inline_root_origin() {
+    let html = r#"<!DOCTYPE html>
+    <html><head><style>
+        body { margin: 0; }
+        #wrap { margin-left: 30px; margin-top: 40px; transform: translate(20px, 10px); }
+        #p { margin: 0; padding: 5px 8px; }
+    </style></head>
+    <body>
+        <div id="wrap"><p id="p"><span id="empty"></span></p></div>
+    </body></html>"#;
+
+    let mut doc = HtmlDocument::from_html(
+        html,
+        DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            html_parser_provider: Some(Arc::new(HtmlProvider) as _),
+            ..Default::default()
+        },
+    );
+    doc.resolve_at_time_origin();
+
+    let empty = node(&doc, "#empty");
+    let bounding = doc.bounding_client_rect(empty).unwrap();
+    assert_eq!(bounding.width, 0.0);
+    assert_eq!(bounding.height, 0.0);
+    assert!(
+        (bounding.x - 58.0).abs() < 0.01,
+        "expected empty inline x=30+20+8=58, got {bounding:?}"
+    );
+    assert!(
+        (bounding.y - 55.0).abs() < 0.01,
+        "expected empty inline y=40+10+5=55, got {bounding:?}"
+    );
+
+    let client_rects = doc.node_client_rects(empty);
+    assert_eq!(client_rects.len(), 1);
+    assert_eq!(client_rects[0], bounding);
+}

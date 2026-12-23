@@ -3949,7 +3949,10 @@ impl BaseDocument {
         // Non-atomic inline elements have no layout box of their own: return
         // the union of their per-line-box fragment rects.
         if let Some(rects) = self.inline_fragment_rects(node_id) {
-            return rects.reduce(BoundingRect::union);
+            return rects.reduce(BoundingRect::union).or_else(|| {
+                self.get_node(node_id)
+                    .and_then(|node| self.empty_inline_fallback_rect(node, true))
+            });
         }
 
         let node = self.get_node(node_id)?;
@@ -3982,15 +3985,16 @@ impl BaseDocument {
         crate::resolve_2d_transform(styles.get_box(), reference_box)
     }
 
-    fn transformed_border_box(
+    /// Resolve the cumulative 2D affine transform mapping points in `node_id`'s local
+    /// border-box coordinates (CSS pixels) into either viewport (`viewport_relative = true`)
+    /// or document/page (`viewport_relative = false`) coordinates, accounting for 2D CSS
+    /// transforms, intermediate scroll offsets, and `position: fixed`.
+    fn node_transform_to_coord_space(
         &self,
         node_id: NodeId,
         viewport_relative: bool,
-    ) -> Option<BoundingRect> {
-        let node = self.get_node(node_id)?;
-        let size = node.final_layout().size;
-        let local_rect = kurbo::Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
-
+    ) -> Option<kurbo::Affine> {
+        self.get_node(node_id)?;
         let mut transform = kurbo::Affine::IDENTITY;
         let mut current_id = node_id;
 
@@ -4035,6 +4039,78 @@ impl BaseDocument {
             }
         }
 
+        Some(transform)
+    }
+
+    fn transformed_inline_fragment_rects<'a>(
+        &'a self,
+        node: &'a Node,
+        viewport_relative: bool,
+    ) -> Option<impl Iterator<Item = BoundingRect> + 'a> {
+        let fragments = node.inline_fragment_boxes()?;
+        let inline_root = node.inline_root_ancestor()?;
+        let transform = self.node_transform_to_coord_space(inline_root.id, viewport_relative)?;
+        Some(fragments.map(move |rect| {
+            let local = kurbo::Rect::new(
+                rect.left as f64,
+                rect.top as f64,
+                rect.right as f64,
+                rect.bottom as f64,
+            );
+            let bbox = transform.transform_rect_bbox(local);
+            BoundingRect {
+                x: bbox.x0,
+                y: bbox.y0,
+                width: bbox.width(),
+                height: bbox.height(),
+            }
+        }))
+    }
+
+    fn empty_inline_fallback_rect(
+        &self,
+        node: &Node,
+        viewport_relative: bool,
+    ) -> Option<BoundingRect> {
+        let inline_root = node.inline_root_ancestor()?;
+        let transform = self.node_transform_to_coord_space(inline_root.id, viewport_relative)?;
+        let root_layout = inline_root.final_layout();
+        let inset = root_layout.padding + root_layout.border;
+        let block_offset = inline_root
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+            .map(|il| il.block_offset)
+            .unwrap_or(0.0);
+        let origin_x = inset.left as f64;
+        let origin_y = (inset.top + block_offset) as f64;
+        let local_origin = kurbo::Rect::new(origin_x, origin_y, origin_x, origin_y);
+        let bbox = transform.transform_rect_bbox(local_origin);
+        Some(BoundingRect {
+            x: bbox.x0,
+            y: bbox.y0,
+            width: bbox.width(),
+            height: bbox.height(),
+        })
+    }
+
+    fn transformed_border_box(
+        &self,
+        node_id: NodeId,
+        viewport_relative: bool,
+    ) -> Option<BoundingRect> {
+        let node = self.get_node(node_id)?;
+        if let Some(mut rects) = self.transformed_inline_fragment_rects(node, viewport_relative) {
+            if let Some(first) = rects.next() {
+                return Some(rects.fold(first, BoundingRect::union));
+            }
+            if let Some(fallback) = self.empty_inline_fallback_rect(node, viewport_relative) {
+                return Some(fallback);
+            }
+        }
+
+        let size = node.final_layout().size;
+        let local_rect = kurbo::Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
+        let transform = self.node_transform_to_coord_space(node_id, viewport_relative)?;
         let bbox = transform.transform_rect_bbox(local_rect);
         Some(BoundingRect {
             x: bbox.x0,
@@ -4124,10 +4200,19 @@ impl BaseDocument {
     /// return a single rect. Non-atomic inline elements (which are laid out as style
     /// spans within an inline root's text layout) return one rect per line box.
     pub fn node_client_rects(&self, node_id: NodeId) -> Vec<BoundingRect> {
-        match self.inline_fragment_rects(node_id) {
-            Some(rects) => rects.collect(),
-            None => self.get_client_bounding_rect(node_id).into_iter().collect(),
+        if let Some(node) = self.get_node(node_id)
+            && let Some(rects) = self.transformed_inline_fragment_rects(node, true)
+        {
+            let rects: Vec<_> = rects.collect();
+            if !rects.is_empty() {
+                return rects;
+            }
+            return self
+                .empty_inline_fallback_rect(node, true)
+                .into_iter()
+                .collect();
         }
+        self.bounding_client_rect(node_id).into_iter().collect()
     }
 
     /// Computes per-line-box fragment rects for a non-atomic inline element by walking
