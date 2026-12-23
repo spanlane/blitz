@@ -126,6 +126,7 @@ mod scroll_clamp;
 mod scrollbar_drag;
 mod scrollbars;
 mod scrollend;
+mod select_element;
 mod select_event;
 mod selectionchange_event;
 mod stale_dirty_descendants;

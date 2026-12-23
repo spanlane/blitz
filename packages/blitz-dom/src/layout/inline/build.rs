@@ -147,13 +147,22 @@ pub(crate) fn build_inline_layout_into(
             .and_then(|parent_id| nodes[parent_id].primary_styles())
     });
 
-    let parley_style = root_node_style
+    let mut parley_style = root_node_style
         .as_ref()
         .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
         .unwrap_or_else(|| parley::TextStyle {
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
         });
+    let select_label = root_node
+        .element_data()
+        .and_then(|el| match &el.special_data {
+            crate::node::SpecialElementData::Select(data) => Some(data.label.as_str()),
+            _ => None,
+        });
+    if select_label.is_some() {
+        parley_style.white_space_collapse = WhiteSpaceCollapse::Preserve;
+    }
     let root_unrestricted = uses_unrestricted_line_break(&parley_style);
 
     // State only materialized when an inline formatting context mixes normal
@@ -178,6 +187,16 @@ pub(crate) fn build_inline_layout_into(
             style.clone_direction(),
             style.clone_unicode_bidi(),
         ));
+    }
+
+    if let Some(label) = select_label {
+        builder.push_text(inline_context_root_node_id.as_u64(), label);
+        let (text, offset_map) = builder.build_into(&mut text_layout.layout);
+        text_layout.text = text;
+        text_layout.offset_map = offset_map;
+        text_layout.performed = None;
+        text_layout.layout.break_all_lines(None);
+        return;
     }
 
     let mut line_break_tracker = LineBreakModeTracker::default();

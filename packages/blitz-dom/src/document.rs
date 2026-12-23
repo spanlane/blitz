@@ -488,6 +488,10 @@ pub struct BaseDocument {
     pub(crate) stylesheet_generation: u64,
     /// Map from form control node ID's to their associated forms node ID's
     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
+    pub(crate) select_nodes: HashSet<NodeId>,
+    pub(crate) dirty_select_nodes: HashSet<NodeId>,
+    pub open_select: Option<NodeId>,
+    pub(crate) select_pointer_capture: bool,
     /// Nodes that contain sub documents
     pub(crate) sub_document_nodes: HashSet<NodeId>,
     /// Load state (abort controller and in-flight request id) for each
@@ -719,6 +723,10 @@ impl BaseDocument {
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
+            select_nodes: HashSet::new(),
+            dirty_select_nodes: HashSet::new(),
+            open_select: None,
+            select_pointer_capture: false,
             net_provider,
             navigation_provider,
             shell_provider,
@@ -2794,6 +2802,7 @@ impl BaseDocument {
     }
 
     pub(crate) fn clear_focus_at(&mut self, timestamp: Timestamp) {
+        self.close_select();
         self.clear_keyboard_active_node();
         if let Some(id) = self.focus_node_id {
             let shell_provider = self.shell_provider.clone();
@@ -2950,7 +2959,8 @@ impl BaseDocument {
             return false;
         }
 
-        // Changing focus disarms any active Space key press
+        // Changing focus closes any open select and disarms any active Space key press
+        self.close_select();
         self.clear_keyboard_active_node();
 
         #[cfg(feature = "tracing")]

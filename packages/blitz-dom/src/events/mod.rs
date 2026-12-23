@@ -376,8 +376,8 @@ pub(crate) fn handle_dom_event(
         DomEventData::PointerCancel(_) => {
             // Do nothing (active state is reset in the event driver)
         }
-        DomEventData::Click(event) => {
-            handle_click(doc, target_node_id, event, timestamp);
+        DomEventData::Click(click_event) => {
+            handle_click(doc, target_node_id, click_event, event.source, timestamp);
         }
         DomEventData::KeyDown(event) => {
             handle_key_or_input_event(

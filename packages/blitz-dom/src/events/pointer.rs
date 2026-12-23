@@ -5,8 +5,8 @@ use stylo_taffy::CopyStyleGetters;
 
 use blitz_traits::{
     events::{
-        BlitzInputEvent, BlitzPointerEvent, DomEventData, MouseEventButton, MouseEventButtons,
-        PointerKind,
+        BlitzInputEvent, BlitzPointerEvent, DomEventData, EventDispatchSource, MouseEventButton,
+        MouseEventButtons, PointerKind,
     },
     navigation::{NavigationOptions, NavigationTarget},
     time::Timestamp,
@@ -719,6 +719,7 @@ pub(crate) fn handle_click(
     doc: &mut BaseDocument,
     target: NodeId,
     event: &BlitzPointerEvent,
+    event_source: EventDispatchSource,
     timestamp: Timestamp,
 ) {
     let double_click_event = event.clone();
@@ -752,6 +753,23 @@ pub(crate) fn handle_click(
             }
 
             match el.name.local {
+                local_name!("select")
+                    if matches!(el.special_data, SpecialElementData::Select(_)) =>
+                {
+                    if event_source == EventDispatchSource::Input {
+                        if doc.open_select == Some(node_id) {
+                            doc.close_select();
+                        } else {
+                            doc.set_focus_to_with_source_at(
+                                node_id,
+                                FocusSource::Pointer,
+                                timestamp,
+                            );
+                            doc.open_select(node_id);
+                        }
+                    }
+                    break 'matched;
+                }
                 local_name!("input") if el.is_checkbox_input() => {
                     let mut is_checked = false;
                     doc.snapshot_node_and(node_id, ElementState::CHECKED, |node| {

@@ -38,6 +38,9 @@ pub(crate) fn handle_key_or_input_event(
         if event.is_composing {
             return;
         }
+        if doc.handle_select_key(event, timestamp) {
+            return;
+        }
         if event.key == Key::Named(NamedKey::Tab)
             && !event
                 .modifiers

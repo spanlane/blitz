@@ -286,6 +286,15 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
     }
 
     fn dispatch_ui_event(&mut self, event: UiEventData, timestamp: Timestamp) {
+        let consumed = self
+            .doc
+            .inner_mut()
+            .handle_select_ui_event(&event, timestamp);
+        if consumed {
+            self.flush_pending_events();
+            return;
+        }
+
         if matches!(event, UiEventData::WindowFocus | UiEventData::WindowBlur) {
             self.doc
                 .inner_mut()
