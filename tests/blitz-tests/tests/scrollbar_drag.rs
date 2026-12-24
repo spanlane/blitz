@@ -1,14 +1,19 @@
 //! Dragging an overlay scrollbar thumb scrolls the container.
 
-use blitz_dom::{DocumentConfig, EventDriver, NodeId, NoopEventHandler, ScrollBehavior};
+use blitz_dom::{
+    Document, DocumentConfig, EventDriver, EventHandler, NodeId, NoopEventHandler, ScrollBehavior,
+};
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::events::{
-    BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, MouseEventButton,
-    MouseEventButtons, Point, PointerCoords, PointerDetails, UiEvent, UiEventData,
+    BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, DomEvent, DomEventData,
+    EventState, MouseEventButton, MouseEventButtons, Point, PointerCoords, PointerDetails, UiEvent,
+    UiEventData,
 };
 use blitz_traits::shell::{ColorScheme, Viewport};
 use blitz_traits::time::Timestamp;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 fn pointer_event(x: f32, y: f32, buttons: MouseEventButtons) -> BlitzPointerEvent {
@@ -135,7 +140,7 @@ fn faded_out_thumb_does_not_capture_drags() {
 }
 
 #[test]
-fn pointer_hover_does_not_summon_hidden_scrollbars() {
+fn pointer_hover_on_scrollbar_strip_summons_hidden_scrollbars() {
     use anyrender::render_to_buffer;
     use anyrender_vello_cpu::VelloCpuImageRenderer;
     use blitz_paint::paint_scene;
@@ -149,10 +154,42 @@ fn pointer_hover_does_not_summon_hidden_scrollbars() {
     }
 
     let mut doc = scroller_doc();
+    let scroller = doc.query_selector("#scroller").unwrap().unwrap();
     let at_rest = render(&mut doc);
+    assert_eq!(doc.scrollbar_opacity(scroller), 0.0);
 
-    // Only scrolling shows overlay scrollbars: hovering where the thumb
-    // would be must not fade them in.
+    // Hovering content left of the scrollbar strip keeps overlay scrollbars hidden.
+    {
+        let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerMove(pointer_event(
+            50.0,
+            50.0,
+            MouseEventButtons::None,
+        ))));
+    }
+    assert_eq!(doc.scrollbar_opacity(scroller), 0.0);
+    assert_eq!(doc.hovered_scrollbar(), None);
+    assert_eq!(at_rest, render(&mut doc));
+
+    // Hovering the scrollbar track strip below the thumb wakes the hidden scrollbar
+    // to opacity 1.0 without setting hovered_scrollbar.
+    {
+        let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerMove(pointer_event(
+            95.0,
+            80.0,
+            MouseEventButtons::None,
+        ))));
+    }
+    assert_eq!(doc.scrollbar_opacity(scroller), 1.0);
+    assert_eq!(doc.hovered_scrollbar(), None);
+    assert_ne!(
+        at_rest,
+        render(&mut doc),
+        "hovering scrollbar strip must wake and paint the thumb"
+    );
+
+    // Moving onto the thumb enters hovered_scrollbar state, and PointerLeave clears it.
     {
         let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
         driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerMove(pointer_event(
@@ -161,9 +198,218 @@ fn pointer_hover_does_not_summon_hidden_scrollbars() {
             MouseEventButtons::None,
         ))));
     }
-    let hovered = render(&mut doc);
+    assert!(doc.hovered_scrollbar().is_some());
+    {
+        let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerLeave(pointer_event(
+            -1.0,
+            8.0,
+            MouseEventButtons::None,
+        ))));
+    }
+    assert_eq!(doc.hovered_scrollbar(), None);
+}
 
-    assert_eq!(at_rest, hovered, "hovering must not paint a thumb");
+#[test]
+fn child_prevent_default_does_not_block_scrollbar_drag_or_receive_pointer_events() {
+    #[derive(Clone, Default)]
+    struct PreventDefaultRecorder {
+        events: Rc<RefCell<Vec<(NodeId, &'static str)>>>,
+    }
+
+    impl EventHandler for PreventDefaultRecorder {
+        fn handle_event(
+            &mut self,
+            _chain: &[NodeId],
+            event: &mut DomEvent,
+            _doc: &mut dyn Document,
+            event_state: &mut EventState,
+        ) {
+            self.events.borrow_mut().push((event.target, event.name()));
+            if matches!(
+                event.data,
+                DomEventData::PointerDown(_)
+                    | DomEventData::MouseDown(_)
+                    | DomEventData::PointerMove(_)
+                    | DomEventData::MouseMove(_)
+            ) {
+                event_state.prevent_default();
+            }
+        }
+    }
+
+    let mut doc = HtmlDocument::from_html(
+        r#"<html><body style="margin:0">
+            <div id="scroller" style="width:100px; height:100px; overflow-y:auto;">
+                <div id="item" style="height:1000px;"></div>
+            </div>
+        </body></html>"#,
+        DocumentConfig {
+            viewport: Some(Viewport::new(100, 100, 1.0, ColorScheme::Light)),
+            html_parser_provider: Some(Arc::new(HtmlProvider) as _),
+            ..Default::default()
+        },
+    );
+    doc.resolve_at_time_origin();
+    let scroller = doc.query_selector("#scroller").unwrap().unwrap();
+    scroll_down(&mut doc, scroller, 450.0);
+
+    // Flush the programmatic scroll/scrollend events before recording drag events.
+    EventDriver::new(&mut doc, NoopEventHandler).flush_pending_events();
+
+    let recorder = PreventDefaultRecorder::default();
+    {
+        let mut driver = EventDriver::new(&mut doc, recorder.clone());
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(pointer_event(
+            97.0,
+            50.0,
+            MouseEventButtons::Primary,
+        ))));
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerMove(pointer_event(
+            97.0,
+            16.0,
+            MouseEventButtons::Primary,
+        ))));
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerUp(pointer_event(
+            97.0,
+            16.0,
+            MouseEventButtons::None,
+        ))));
+    }
+
+    let offset = doc.get_node(scroller).unwrap().scroll_offset().y;
+    assert!(
+        offset.abs() < 1.0,
+        "child prevent_default must not block scrollbar drag, got offset {offset}"
+    );
+
+    let events = recorder.events.borrow();
+    assert!(
+        !events.iter().any(|(_, name)| matches!(
+            *name,
+            "pointerdown" | "mousedown" | "pointermove" | "mousemove" | "pointerup" | "click"
+        )),
+        "scrollbar drag must not dispatch pointer/click events to content: {events:?}"
+    );
+    assert!(
+        events.contains(&(scroller, "scroll")),
+        "scrollbar drag must dispatch scroll event: {events:?}"
+    );
+    assert!(
+        events.contains(&(scroller, "scrollend")),
+        "scrollbar drag release must dispatch scrollend event: {events:?}"
+    );
+}
+
+#[test]
+fn pointer_cancel_mid_drag_ends_scrollbar_drag_and_fires_scrollend() {
+    #[derive(Clone, Default)]
+    struct EventNameRecorder(Rc<RefCell<Vec<&'static str>>>);
+
+    impl EventHandler for EventNameRecorder {
+        fn handle_event(
+            &mut self,
+            _chain: &[NodeId],
+            event: &mut DomEvent,
+            _doc: &mut dyn Document,
+            _event_state: &mut EventState,
+        ) {
+            self.0.borrow_mut().push(event.name());
+        }
+    }
+
+    let mut doc = scroller_doc();
+    let scroller = doc.query_selector("#scroller").unwrap().unwrap();
+    scroll_down(&mut doc, scroller, 450.0);
+    EventDriver::new(&mut doc, NoopEventHandler).flush_pending_events();
+
+    let recorder = EventNameRecorder::default();
+    {
+        let mut driver = EventDriver::new(&mut doc, recorder.clone());
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerDown(pointer_event(
+            97.0,
+            50.0,
+            MouseEventButtons::Primary,
+        ))));
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerMove(pointer_event(
+            97.0,
+            33.0,
+            MouseEventButtons::Primary,
+        ))));
+    }
+    assert!(doc.scrollbar_drag_target().is_some());
+    assert!(
+        !recorder.0.borrow().contains(&"scrollend"),
+        "scrollend must not fire before drag ends"
+    );
+
+    let offset_before_cancel = doc.get_node(scroller).unwrap().scroll_offset().y;
+    {
+        let mut driver = EventDriver::new(&mut doc, recorder.clone());
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerCancel(pointer_event(
+            97.0,
+            33.0,
+            MouseEventButtons::None,
+        ))));
+    }
+    assert_eq!(doc.scrollbar_drag_target(), None);
+    assert_eq!(doc.hovered_scrollbar(), None);
+    assert!(
+        recorder.0.borrow().contains(&"scrollend"),
+        "PointerCancel mid-drag must fire scrollend: {:?}",
+        recorder.0.borrow()
+    );
+
+    // Subsequent moves must not continue dragging the scrollbar.
+    {
+        let mut driver = EventDriver::new(&mut doc, NoopEventHandler);
+        driver.handle_ui_event(UiEvent::untimed(UiEventData::PointerMove(pointer_event(
+            97.0,
+            80.0,
+            MouseEventButtons::Primary,
+        ))));
+    }
+    assert_eq!(
+        doc.get_node(scroller).unwrap().scroll_offset().y,
+        offset_before_cancel
+    );
+}
+
+#[test]
+fn dragging_nested_scroller_past_clamp_does_not_chain_to_ancestor() {
+    let mut doc = HtmlDocument::from_html(
+        r#"<html><body style="margin:0">
+            <div id="outer" style="width:100px; height:100px; overflow-y:auto;">
+                <div id="inner" style="width:100px; height:100px; overflow-y:auto;">
+                    <div style="height:500px;"></div>
+                </div>
+                <div style="height:500px;"></div>
+            </div>
+        </body></html>"#,
+        DocumentConfig {
+            viewport: Some(Viewport::new(100, 100, 1.0, ColorScheme::Light)),
+            html_parser_provider: Some(Arc::new(HtmlProvider) as _),
+            ..Default::default()
+        },
+    );
+    doc.resolve_at_time_origin();
+    let outer = doc.query_selector("#outer").unwrap().unwrap();
+    let inner = doc.query_selector("#inner").unwrap().unwrap();
+
+    scroll_down(&mut doc, inner, 200.0);
+    // Drag inner's thumb far past its bottom clamp.
+    drag(&mut doc, (95.0, 50.0), (95.0, 400.0));
+
+    let inner_y = doc.get_node(inner).unwrap().scroll_offset().y;
+    let outer_y = doc.get_node(outer).unwrap().scroll_offset().y;
+    assert!(
+        (inner_y - 400.0).abs() < 1.0,
+        "expected inner scroller clamped at 400, got {inner_y}"
+    );
+    assert_eq!(
+        outer_y, 0.0,
+        "dragging nested scrollbar past clamp must not chain scroll into ancestor"
+    );
 }
 
 #[test]

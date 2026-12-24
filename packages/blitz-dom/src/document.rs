@@ -1046,7 +1046,10 @@ impl BaseDocument {
             self.caret_blink.anchor_time = None;
             self.unactive_node();
             self.mousedown_node_id = None;
-            self.drag_mode = DragMode::None;
+            if let DragMode::ScrollbarDrag(state) = self.drag_mode.take() {
+                self.show_scrollbars(state.scrollbar.node_id);
+                self.hovered_scrollbar = None;
+            }
             if let Some(id) = self.focus_node_id {
                 self.cancel_ime_composition(id, timestamp);
             }
@@ -3277,13 +3280,13 @@ impl BaseDocument {
     }
 
     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
-    /// thumb under the point (shares the traversal, so it costs nothing
-    /// extra).
+    /// (thumb or track strip) under the point (shares the traversal, so it
+    /// costs nothing extra).
     pub(crate) fn hit_with_scrollbar(
         &self,
         x: f32,
         y: f32,
-    ) -> (Option<HitResult>, Option<crate::node::ScrollbarRef>) {
+    ) -> (Option<HitResult>, Option<crate::node::ScrollbarHit>) {
         if self.root_node().first_element_child().is_none() {
             #[cfg(feature = "tracing")]
             tracing::warn!("No DOM - not resolving hit test");
@@ -3305,11 +3308,18 @@ impl BaseDocument {
     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
         self.last_client_pointer_position = Some(taffy::Point { x, y });
 
-        let (hit, hovered_scrollbar) = self.hit_with_scrollbar(x, y);
-        // A faded-out thumb is not interactive: pointer moves never fade
-        // overlay scrollbars back in (only scrolling shows them).
-        let hovered_scrollbar =
-            hovered_scrollbar.filter(|scrollbar| self.scrollbar_opacity(scrollbar.node_id) > 0.0);
+        let (hit, scrollbar_hit) = self.hit_with_scrollbar(x, y);
+        // Hovering an overflowing container's scrollbar strip wakes hidden or
+        // fading overlay scrollbars; only hovering the thumb itself enters the
+        // hovered-thumb state.
+        let mut scrollbar_woken = false;
+        let hovered_scrollbar = if let Some(sb_hit) = scrollbar_hit {
+            scrollbar_woken = self.scrollbar_opacity(sb_hit.scrollbar.node_id) < 1.0;
+            self.show_scrollbars(sb_hit.scrollbar.node_id);
+            sb_hit.on_thumb.then_some(sb_hit.scrollbar)
+        } else {
+            None
+        };
         // Scrollbar-thumb hover is part of hover state: track it here so a
         // pointer crossing a thumb restyles it even when the hit node (the
         // content under the overlay thumb) is unchanged.
@@ -3325,6 +3335,9 @@ impl BaseDocument {
             }
         }
         self.hovered_scrollbar = hovered_scrollbar;
+        if scrollbar_changed || scrollbar_woken {
+            self.shell_provider.request_redraw();
+        }
 
         // Store both the precise layout node that was hit (transient: used for
         // cursor/style queries) and its canonical DOM target (persistent: must
@@ -3333,7 +3346,7 @@ impl BaseDocument {
         let hit_node_id = hit.map(|hit| hit.node_id);
         let new_is_text = hit.map(|hit| hit.is_text).unwrap_or(false);
 
-        self.set_hover_node(hit_node_id, new_is_text) || scrollbar_changed
+        self.set_hover_node(hit_node_id, new_is_text) || scrollbar_changed || scrollbar_woken
     }
 
     /// Like [`Self::set_hover_to`], except that a captured pointer hovers its capture
@@ -3377,8 +3390,16 @@ impl BaseDocument {
         self.last_client_pointer_position = None;
         self.hover_hit_node_id = None;
 
+        let cleared_scrollbar = if let Some(scrollbar) = self.hovered_scrollbar.take() {
+            self.show_scrollbars(scrollbar.node_id);
+            self.shell_provider.request_redraw();
+            true
+        } else {
+            false
+        };
+
         let Some(hover_node_id) = self.hover_node_id else {
-            return false;
+            return cleared_scrollbar;
         };
 
         let old_node_path = self.interaction_state_chain(Some(hover_node_id));
@@ -3402,8 +3423,10 @@ impl BaseDocument {
         let Some(pos) = self.last_client_pointer_position else {
             return false;
         };
-        // A captured pointer hovers its capture target, whatever is under it
-        if !self.pointer_captures.is_empty() {
+        // A captured pointer or active scrollbar drag keeps its implicit
+        // target, whatever is under it
+        if !self.pointer_captures.is_empty() || matches!(self.drag_mode, DragMode::ScrollbarDrag(_))
+        {
             return false;
         }
         let prev_hover = self.hover_state();

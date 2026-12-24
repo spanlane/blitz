@@ -1755,7 +1755,7 @@ impl Node {
         x: f32,
         y: f32,
         scale: f64,
-        scrollbar: &mut Option<crate::node::ScrollbarRef>,
+        scrollbar: &mut Option<crate::node::ScrollbarHit>,
     ) -> Option<HitResult> {
         let child = self.tree().get(hoisted.node_id)?;
         // Z-order hoisting bypasses paint ancestors. Only ancestors on the
@@ -1780,15 +1780,15 @@ impl Node {
     }
 
     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
-    /// thumb under the point into `scrollbar` during the same descent (so
-    /// thumb hit-testing shares the exact coordinate handling — transforms
-    /// included — of every other hit test).
+    /// (thumb or track strip) under the point into `scrollbar` during the same
+    /// descent (so scrollbar hit-testing shares the exact coordinate handling —
+    /// transforms included — of every other hit test).
     pub(crate) fn hit_inner(
         &self,
         x: f32,
         y: f32,
         scale: f64,
-        scrollbar: &mut Option<crate::node::ScrollbarRef>,
+        scrollbar: &mut Option<crate::node::ScrollbarHit>,
     ) -> Option<HitResult> {
         use style::computed_values::pointer_events::T as PointerEvents;
         use style::computed_values::visibility::T as Visibility;

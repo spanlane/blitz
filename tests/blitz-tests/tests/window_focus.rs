@@ -79,20 +79,37 @@ fn window_blur_ends_scrollbar_drag_and_clears_active_state() {
         </body></html>"#,
     );
     let scroller = harness.node("#scroller");
+
+    // 1. Content press sets :active and mousedown_node_id; WindowBlur clears both.
+    harness.dispatch(UiEvent::untimed(UiEventData::PointerDown(
+        mouse_pointer_event(50.0, 50.0),
+    )));
+    assert!(harness.base().get_node(scroller).unwrap().is_active());
+    assert!(harness.base().get_mousedown_node_id().is_some());
+
+    harness.dispatch(UiEvent::untimed(UiEventData::WindowBlur));
+    assert!(!harness.base().get_node(scroller).unwrap().is_active());
+    assert_eq!(harness.base().get_mousedown_node_id(), None);
+
+    // 2. Visible scrollbar thumb press starts a scrollbar drag without activating
+    //    content or setting mousedown_node_id; WindowBlur ends the drag, clears
+    //    hovered_scrollbar, and restarts the fade-out delay (opacity remains 1.0).
+    harness.dispatch(UiEvent::untimed(UiEventData::WindowFocus));
     harness
         .base_mut()
         .scroll_by(scroller, 0.0, 450.0, ScrollBehavior::Instant);
     harness.dispatch(UiEvent::untimed(UiEventData::PointerDown(
         mouse_pointer_event(97.0, 50.0),
     )));
-    assert!(harness.base().get_node(scroller).unwrap().is_active());
-    assert!(harness.base().get_mousedown_node_id().is_some());
-    assert!(harness.base().scrollbar_drag_target().is_some());
-
-    harness.dispatch(UiEvent::untimed(UiEventData::WindowBlur));
     assert!(!harness.base().get_node(scroller).unwrap().is_active());
     assert_eq!(harness.base().get_mousedown_node_id(), None);
+    assert!(harness.base().scrollbar_drag_target().is_some());
+    assert!(harness.base().hovered_scrollbar().is_some());
+
+    harness.dispatch(UiEvent::untimed(UiEventData::WindowBlur));
     assert_eq!(harness.base().scrollbar_drag_target(), None);
+    assert_eq!(harness.base().hovered_scrollbar(), None);
+    assert_eq!(harness.base().scrollbar_opacity(scroller), 1.0);
 }
 
 #[test]
