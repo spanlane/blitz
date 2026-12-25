@@ -142,6 +142,7 @@ mod text_decoration_propagation;
 mod text_decoration_snapping;
 mod text_geometry;
 mod text_input_caret;
+mod text_input_overflow;
 mod text_offset_map;
 mod text_selection_anonymous_block;
 mod text_transform;

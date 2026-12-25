@@ -109,6 +109,7 @@ button {
 
 textarea {
     font-family: monospace;
+    overflow: clip;
 }
 
 /* https://html.spec.whatwg.org/multipage/rendering.html#form-controls */
@@ -162,6 +163,20 @@ input[type="button"] {
 input[type="submit"],
 input[type="reset"],
 input[type="button"] {
+    overflow: clip !important;
+}
+
+/* Text-entry inputs clip their internal editable content and never contribute
+ * scrollable overflow to ancestor scroll containers. Scoped explicitly to
+ * text-entry types so checkbox/radio/range/file/color keep default overflow. */
+input:not([type]),
+input[type="text" i],
+input[type="password" i],
+input[type="email" i],
+input[type="number" i],
+input[type="tel" i],
+input[type="url" i],
+input[type="search" i] {
     overflow: clip !important;
 }
 
