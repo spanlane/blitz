@@ -59,12 +59,12 @@ browser-persistence = { path = "./apps/browser/persistence" }
 blitz-test-harness = { path = "./packages/blitz-test-harness" }
 
 # Servo dependencies
-style = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.1", package = "stylo" }
-style_traits = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.1", package = "stylo_traits" }
-style_atoms = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.1", package = "stylo_atoms" }
-style_config = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.1", package = "stylo_static_prefs" }
-style_dom = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.1", package = "stylo_dom" }
-selectors = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.1", package = "selectors" }
+style = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.2", package = "stylo" }
+style_traits = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.2", package = "stylo_traits" }
+style_atoms = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.2", package = "stylo_atoms" }
+style_config = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.2", package = "stylo_static_prefs" }
+style_dom = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.2", package = "stylo_dom" }
+selectors = { git = "https://github.com/spanlane/stylo.git", tag = "spanlane-stylo-v0.26.0-dogfood.2", package = "selectors" }
 cssparser = { version = "0.38.0" }
 
 # HTML5ever dependencies

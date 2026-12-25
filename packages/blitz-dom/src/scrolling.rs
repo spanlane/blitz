@@ -6,8 +6,10 @@ use std::time::Duration;
 use blitz_traits::events::{BlitzScrollEvent, DomEvent, DomEventData, EventDispatchSource};
 use blitz_traits::node_id::NodeId;
 use blitz_traits::time::Timestamp;
+use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::values::computed::Overflow;
+use style::values::computed::length::{CSSPixelLength, NonNegativeLengthPercentageOrAuto};
 use style::values::specified::box_::DisplayInside;
 use stylo_taffy::CopyStyleGetters;
 
@@ -55,6 +57,39 @@ fn viewport_axis_scrollable(overflow: Overflow, include_hidden: bool) -> bool {
 
 fn can_scroll_axis(current: f64, min: f64, max: f64, delta: f64) -> bool {
     (delta < 0.0 && current > min) || (delta > 0.0 && current < max)
+}
+
+fn resolve_scroll_padding_side(val: &NonNegativeLengthPercentageOrAuto, basis: f64) -> f64 {
+    let basis = if basis.is_finite() && basis > 0.0 {
+        basis
+    } else {
+        0.0
+    };
+    match val {
+        NonNegativeLengthPercentageOrAuto::Auto => 0.0,
+        NonNegativeLengthPercentageOrAuto::LengthPercentage(lp) => {
+            let px = lp.0.resolve(CSSPixelLength::new(basis as f32)).px();
+            if px.is_finite() {
+                px.max(0.0) as f64
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn resolve_scroll_padding_sides(
+    styles: &ComputedValues,
+    scrollport_width: f64,
+    scrollport_height: f64,
+) -> (f64, f64, f64, f64) {
+    let padding = styles.get_padding();
+    (
+        resolve_scroll_padding_side(&padding.scroll_padding_top, scrollport_height),
+        resolve_scroll_padding_side(&padding.scroll_padding_right, scrollport_width),
+        resolve_scroll_padding_side(&padding.scroll_padding_bottom, scrollport_height),
+        resolve_scroll_padding_side(&padding.scroll_padding_left, scrollport_width),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -969,27 +1004,95 @@ impl BaseDocument {
         });
     }
 
+    /// Resolve the computed `scroll-padding-{top,right,bottom,left}` of `node_id` to
+    /// non-negative CSS pixels `[top, right, bottom, left]`.
+    ///
+    /// Percentages resolve against the scrollport dimensions: the viewport size for the root
+    /// element, or `(client_width, client_height)` for inner scroll containers. Returns `[0.0; 4]`
+    /// for missing, detached, or unstyled nodes without panicking.
+    pub fn resolved_scroll_padding(&self, node_id: NodeId) -> [f64; 4] {
+        let Some(node) = self.nodes.get(node_id) else {
+            return [0.0; 4];
+        };
+        if !node.flags.is_in_document() {
+            return [0.0; 4];
+        }
+        let Some(styles) = node.primary_styles() else {
+            return [0.0; 4];
+        };
+        let is_root = self
+            .try_root_element()
+            .is_some_and(|root| root.id == node_id);
+        let (scrollport_width, scrollport_height) = if is_root {
+            let raw_scale = self.viewport.scale() as f64;
+            let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+                raw_scale
+            } else {
+                1.0
+            };
+            (
+                self.viewport.window_size.0 as f64 / scale,
+                self.viewport.window_size.1 as f64 / scale,
+            )
+        } else if node.try_layout_data().is_some() {
+            (node.client_width() as f64, node.client_height() as f64)
+        } else {
+            (0.0, 0.0)
+        };
+        let (top, right, bottom, left) =
+            resolve_scroll_padding_sides(&styles, scrollport_width, scrollport_height);
+        [top, right, bottom, left]
+    }
+
     fn aligned_scroll_offset(
         current: f64,
         viewport_size: f64,
         target_start: f64,
         target_size: f64,
         position: ScrollLogicalPosition,
+        pad_start: f64,
+        pad_end: f64,
     ) -> f64 {
+        let viewport_size = if viewport_size.is_finite() && viewport_size > 0.0 {
+            viewport_size
+        } else {
+            0.0
+        };
+        let raw_start = if pad_start.is_finite() && pad_start > 0.0 {
+            pad_start
+        } else {
+            0.0
+        };
+        let raw_end = if pad_end.is_finite() && pad_end > 0.0 {
+            pad_end
+        } else {
+            0.0
+        };
+        let total_pad = raw_start + raw_end;
+        let (pad_start, pad_end) = if total_pad > viewport_size && total_pad > 0.0 {
+            let scale = viewport_size / total_pad;
+            (raw_start * scale, raw_end * scale)
+        } else {
+            (raw_start, raw_end)
+        };
+
         let target_end = target_start + target_size;
         match position {
-            ScrollLogicalPosition::Start => target_start,
-            ScrollLogicalPosition::Center => target_start - (viewport_size - target_size) / 2.0,
-            ScrollLogicalPosition::End => target_end - viewport_size,
+            ScrollLogicalPosition::Start => target_start - pad_start,
+            ScrollLogicalPosition::Center => {
+                target_start - (pad_start + viewport_size - pad_end) / 2.0 + target_size / 2.0
+            }
+            ScrollLogicalPosition::End => target_end - (viewport_size - pad_end),
             ScrollLogicalPosition::Nearest => {
-                let viewport_end = current + viewport_size;
-                if (target_start >= current && target_end <= viewport_end)
-                    || (target_start <= current && target_end >= viewport_end)
+                let visible_start = current + pad_start;
+                let visible_end = current + viewport_size - pad_end;
+                if (target_start >= visible_start && target_end <= visible_end)
+                    || (target_start <= visible_start && target_end >= visible_end)
                 {
                     current
                 } else {
-                    let start_offset = target_start;
-                    let end_offset = target_end - viewport_size;
+                    let start_offset = target_start - pad_start;
+                    let end_offset = target_end - (viewport_size - pad_end);
                     if (start_offset - current).abs() < (end_offset - current).abs() {
                         start_offset
                     } else {
@@ -1182,12 +1285,17 @@ impl BaseDocument {
             )
         };
 
+        let [pad_top, pad_right, pad_bottom, pad_left] =
+            self.resolved_scroll_padding(target_container);
+
         let aligned_x = Self::aligned_scroll_offset(
             current.x,
             viewport_width,
             target_start_x,
             target_size.width as f64,
             horizontal,
+            pad_left,
+            pad_right,
         );
         let aligned_y = Self::aligned_scroll_offset(
             current.y,
@@ -1195,6 +1303,8 @@ impl BaseDocument {
             target_start_y,
             target_size.height as f64,
             vertical,
+            pad_top,
+            pad_bottom,
         );
 
         let target_x = if can_scroll_x {
@@ -1257,6 +1367,8 @@ impl BaseDocument {
             if Some(parent_id) != root_id {
                 let (cur, min, max) = self.scroll_state(ScrollTarget::Node(parent_id), false);
                 if max.x > min.x || max.y > min.y {
+                    let [pad_top, pad_right, pad_bottom, pad_left] =
+                        self.resolved_scroll_padding(parent_id);
                     let parent = &self.nodes[parent_id];
                     let border = parent.final_layout().border;
                     let client_w = parent.client_width() as f64;
@@ -1270,6 +1382,8 @@ impl BaseDocument {
                             target_in_pad_x,
                             target_width,
                             ScrollLogicalPosition::Nearest,
+                            pad_left,
+                            pad_right,
                         )
                         .clamp(min.x, max.x),
                         y: Self::aligned_scroll_offset(
@@ -1278,6 +1392,8 @@ impl BaseDocument {
                             target_in_pad_y,
                             target_height,
                             ScrollLogicalPosition::Nearest,
+                            pad_top,
+                            pad_bottom,
                         )
                         .clamp(min.y, max.y),
                     };
@@ -1305,6 +1421,9 @@ impl BaseDocument {
         if self.viewport.window_size.0 > 0 && self.viewport.window_size.1 > 0 {
             let (cur, min, max) = self.scroll_state(ScrollTarget::Viewport, false);
             if max.x > min.x || max.y > min.y {
+                let [pad_top, pad_right, pad_bottom, pad_left] = root_id
+                    .map(|id| self.resolved_scroll_padding(id))
+                    .unwrap_or([0.0; 4]);
                 let scale = self.viewport.scale() as f64;
                 let vp_w = self.viewport.window_size.0 as f64 / scale;
                 let vp_h = self.viewport.window_size.1 as f64 / scale;
@@ -1315,6 +1434,8 @@ impl BaseDocument {
                         rect_x as f64,
                         target_width,
                         ScrollLogicalPosition::Nearest,
+                        pad_left,
+                        pad_right,
                     )
                     .clamp(min.x, max.x),
                     y: Self::aligned_scroll_offset(
@@ -1323,6 +1444,8 @@ impl BaseDocument {
                         rect_y as f64,
                         target_height,
                         ScrollLogicalPosition::Nearest,
+                        pad_top,
+                        pad_bottom,
                     )
                     .clamp(min.y, max.y),
                 };
@@ -1978,5 +2101,287 @@ mod tests {
                 "scroll_into_view on {label} node must preserve viewport scroll"
             );
         }
+    }
+
+    #[test]
+    fn aligned_scroll_offset_respects_asymmetric_padding_and_degenerate_clamping() {
+        // viewport_size = 200, pad_start = 10, pad_end = 30 -> optimal region [10, 170]
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                200.0,
+                100.0,
+                40.0,
+                ScrollLogicalPosition::Start,
+                10.0,
+                30.0,
+            ),
+            90.0
+        );
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                200.0,
+                100.0,
+                40.0,
+                ScrollLogicalPosition::End,
+                10.0,
+                30.0,
+            ),
+            -30.0
+        );
+        // Center: target_start(100) - (10 + 200 - 30)/2 + 40/2 = 100 - 90 + 20 = 30
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                200.0,
+                100.0,
+                40.0,
+                ScrollLogicalPosition::Center,
+                10.0,
+                30.0,
+            ),
+            30.0
+        );
+
+        // Nearest: target [50, 90] is inside [current(0)+10, current(0)+170] -> stays at 0
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                200.0,
+                50.0,
+                40.0,
+                ScrollLogicalPosition::Nearest,
+                10.0,
+                30.0,
+            ),
+            0.0
+        );
+        // Nearest: target [150, 190] overflows optimal bottom (170) -> end_offset = 190 - 170 = 20
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                200.0,
+                150.0,
+                40.0,
+                ScrollLogicalPosition::Nearest,
+                10.0,
+                30.0,
+            ),
+            20.0
+        );
+        // Nearest: target [105, 135] with current = 100 -> visible_start = 110 -> start_offset = 95
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                100.0,
+                200.0,
+                105.0,
+                30.0,
+                ScrollLogicalPosition::Nearest,
+                10.0,
+                30.0,
+            ),
+            95.0
+        );
+
+        // Degenerate padding: pad_start(80) + pad_end(120) = 200 > viewport(100)
+        // Scales proportionally to (40, 60).
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                100.0,
+                200.0,
+                20.0,
+                ScrollLogicalPosition::Start,
+                80.0,
+                120.0,
+            ),
+            160.0
+        );
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                100.0,
+                200.0,
+                20.0,
+                ScrollLogicalPosition::End,
+                80.0,
+                120.0,
+            ),
+            180.0
+        );
+
+        // Non-finite and negative padding sanitize to 0.0
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                200.0,
+                100.0,
+                40.0,
+                ScrollLogicalPosition::Start,
+                f64::NAN,
+                -20.0,
+            ),
+            100.0
+        );
+        assert_eq!(
+            BaseDocument::aligned_scroll_offset(
+                0.0,
+                200.0,
+                100.0,
+                40.0,
+                ScrollLogicalPosition::End,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ),
+            -60.0
+        );
+    }
+
+    #[test]
+    fn resolved_scroll_padding_percentage_excludes_border_and_handles_auto_and_logical_shorthands()
+    {
+        let (mut doc, body) = make_test_doc();
+        // Border-box 240x220 with 10px border -> client_width = 220, client_height = 200
+        let pct_box = create_styled_div(
+            &mut doc,
+            "box-sizing: border-box; width: 240px; height: 220px; border: 10px solid black; overflow: hidden; scroll-padding: 10% 25% 5% 10%;",
+        );
+        let auto_box = create_styled_div(
+            &mut doc,
+            "width: 200px; height: 200px; scroll-padding: auto;",
+        );
+        let logical_box = create_styled_div(
+            &mut doc,
+            "width: 200px; height: 200px; scroll-padding-block: 4px 24px; scroll-padding-inline: 10px 20px;",
+        );
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(body, &[pct_box, auto_box, logical_box]);
+        }
+        doc.resolve_at_frame_time();
+
+        assert_eq!(
+            doc.resolved_scroll_padding(pct_box),
+            [20.0, 55.0, 10.0, 22.0]
+        );
+        assert_eq!(doc.resolved_scroll_padding(auto_box), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            doc.resolved_scroll_padding(logical_box),
+            [4.0, 20.0, 24.0, 10.0]
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_and_focus_honor_container_and_root_scroll_padding() {
+        let (mut doc, body) = make_test_doc();
+        let html = doc.try_root_element().unwrap().id;
+        // Root viewport is 800x600: scroll-padding-top: 10% -> 60px, bottom: 20px
+        {
+            let mut mutator = doc.mutate();
+            mutator.set_attribute(
+                html,
+                qual_name!("style"),
+                "scroll-padding-top: 10%; scroll-padding-bottom: 20px;",
+            );
+        }
+
+        // Inner container: 200px tall, scroll-padding-block: 10px 30px
+        let container = create_styled_div(
+            &mut doc,
+            "width: 300px; height: 200px; overflow-y: auto; overflow-x: hidden; scroll-padding-block: 10px 30px;",
+        );
+        let top_spacer = create_styled_div(&mut doc, "width: 100px; height: 180px;");
+        let inner_target = create_styled_div(&mut doc, "width: 100px; height: 40px;");
+        let bottom_spacer = create_styled_div(&mut doc, "width: 100px; height: 400px;");
+
+        let page_spacer = create_styled_div(&mut doc, "width: 100px; height: 900px;");
+        let page_target = create_styled_div(&mut doc, "width: 100px; height: 50px;");
+        let page_tail = create_styled_div(&mut doc, "width: 100px; height: 600px;");
+
+        {
+            let mut mutator = doc.mutate();
+            mutator.append_children(container, &[top_spacer, inner_target, bottom_spacer]);
+            mutator.append_children(body, &[container, page_spacer, page_target, page_tail]);
+        }
+        doc.resolve_at_frame_time();
+
+        assert_eq!(doc.resolved_scroll_padding(html), [60.0, 0.0, 20.0, 0.0]);
+        assert_eq!(
+            doc.resolved_scroll_padding(container),
+            [10.0, 0.0, 30.0, 0.0]
+        );
+
+        // Inner scroll_into_view Start: target_y = 180, pad_top = 10 -> scroll_y = 170
+        doc.scroll_into_view(
+            inner_target,
+            ScrollBehavior::Instant,
+            ScrollLogicalPosition::Start,
+            ScrollLogicalPosition::Start,
+        );
+        assert_eq!(doc.nodes[container].scroll_offset().y, 170.0);
+
+        // Inner scroll_into_view End: target_end = 220, viewport(200) - pad_bottom(30) = 170 -> scroll_y = 50
+        doc.scroll_into_view(
+            inner_target,
+            ScrollBehavior::Instant,
+            ScrollLogicalPosition::End,
+            ScrollLogicalPosition::Start,
+        );
+        assert_eq!(doc.nodes[container].scroll_offset().y, 50.0);
+
+        // Inner scroll_into_view Center: 180 - (10 + 200 - 30)/2 + 40/2 = 180 - 90 + 20 = 110
+        doc.scroll_into_view(
+            inner_target,
+            ScrollBehavior::Instant,
+            ScrollLogicalPosition::Center,
+            ScrollLogicalPosition::Start,
+        );
+        assert_eq!(doc.nodes[container].scroll_offset().y, 110.0);
+
+        // Inner scroll_into_view_for_focus (Nearest): reset container scroll to 0,
+        // target [180, 220] exceeds optimal bottom 170 -> scroll_y = 50
+        doc.scroll_to(container, 0.0, 0.0, ScrollBehavior::Instant);
+        assert!(doc.scroll_into_view_for_focus(inner_target));
+        assert_eq!(doc.nodes[container].scroll_offset().y, 50.0);
+
+        // Root viewport scroll_into_view Start: page_target_y = 200 + 900 = 1100, pad_top = 60 -> 1040
+        doc.scroll_into_view(
+            page_target,
+            ScrollBehavior::Instant,
+            ScrollLogicalPosition::Start,
+            ScrollLogicalPosition::Start,
+        );
+        assert_eq!(doc.viewport_scroll().y, 1040.0);
+
+        // Root viewport scroll_into_view_for_focus (Nearest): reset viewport to 0,
+        // target [1100, 1150] exceeds optimal bottom (600 - 20 = 580) -> scroll_y = 1150 - 580 = 570
+        doc.scroll_to(html, 0.0, 0.0, ScrollBehavior::Instant);
+        assert!(doc.scroll_into_view_for_focus(page_target));
+        assert_eq!(doc.viewport_scroll().y, 570.0);
+    }
+
+    #[test]
+    fn resolved_scroll_padding_non_panicking_on_detached_display_none_and_text_nodes() {
+        let (mut doc, body) = make_test_doc();
+        let hidden = create_styled_div(
+            &mut doc,
+            "display: none; width: 200px; height: 200px; scroll-padding: 20%;",
+        );
+        let hidden_child = create_styled_div(&mut doc, "scroll-padding: 12px;");
+        let detached = create_styled_div(&mut doc, "scroll-padding: 12px;");
+        let text_node = {
+            let mut mutator = doc.mutate();
+            let text = mutator.create_text_node("hello");
+            mutator.append_children(hidden, &[hidden_child]);
+            mutator.append_children(body, &[hidden, text]);
+            text
+        };
+        doc.resolve_at_frame_time();
+
+        assert_eq!(doc.resolved_scroll_padding(detached), [0.0; 4]);
+        assert_eq!(doc.resolved_scroll_padding(hidden), [0.0; 4]);
+        assert_eq!(doc.resolved_scroll_padding(hidden_child), [0.0; 4]);
+        assert_eq!(doc.resolved_scroll_padding(text_node), [0.0; 4]);
     }
 }
